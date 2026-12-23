@@ -98,35 +98,151 @@ func (s *SpotifyIntegrationService) ListPlaylists(ctx context.Context, userID st
 	return s.browseablePlaylists(ctx, conn.AccessToken, conn.SpotifyUserID, offset, limit)
 }
 
-// maxBrowseablePageFetches bounds how many consecutive all-hidden pages are
-// skipped in one request before the visible list is returned as-is.
-const maxBrowseablePageFetches = 10
+const (
+	// maxBrowseablePageFetches bounds how many consecutive all-hidden pages are
+	// skipped in one request before the visible list is returned as-is.
+	maxBrowseablePageFetches = 10
+
+	// maxUpstreamPlaylistLimit matches Spotify's maximum /me/playlists page size
+	// so hidden-page scanning does not waste round-trips on smaller caller limits.
+	maxUpstreamPlaylistLimit = 50
+
+	// browseableLookaheadBatchSize bounds concurrent lookahead probes when
+	// skipping consecutive all-hidden pages to avoid triggering Spotify 429s.
+	browseableLookaheadBatchSize = 3
+)
 
 func (s *SpotifyIntegrationService) browseablePlaylists(ctx context.Context, accessToken, spotifyUserID string, offset, limit int) (domain.PlaylistPage, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 || limit > maxUpstreamPlaylistLimit {
+		limit = maxUpstreamPlaylistLimit
+	}
+
 	next := offset
-	for range maxBrowseablePageFetches {
-		page, err := s.provider.ListPlaylists(ctx, accessToken, spotifyUserID, next, limit)
-		if err != nil {
-			return domain.PlaylistPage{}, err
-		}
+	page, err := s.provider.ListPlaylists(ctx, accessToken, spotifyUserID, next, maxUpstreamPlaylistLimit)
+	if err != nil {
+		return domain.PlaylistPage{}, err
+	}
 
-		visible := make([]domain.Playlist, 0, len(page.Items))
-		for _, playlist := range page.Items {
-			if playlist.Browseable {
-				visible = append(visible, playlist)
+	filtered, done := filterBrowseablePage(page, next, limit)
+	if done {
+		return filtered, nil
+	}
+
+	standardStride := *page.Next == next+maxUpstreamPlaylistLimit
+	next = *page.Next
+	fetchesUsed := 1
+
+	for fetchesUsed < maxBrowseablePageFetches {
+		if !standardStride {
+			page, err := s.provider.ListPlaylists(ctx, accessToken, spotifyUserID, next, maxUpstreamPlaylistLimit)
+			if err != nil {
+				return domain.PlaylistPage{}, err
 			}
+			fetchesUsed++
+
+			filtered, done := filterBrowseablePage(page, next, limit)
+			if done {
+				return filtered, nil
+			}
+			next = *page.Next
+			continue
 		}
 
-		if len(visible) > 0 || page.Next == nil || *page.Next <= next {
-			page.Items = visible
-			return page, nil
+		batchSize := min(browseableLookaheadBatchSize, maxBrowseablePageFetches-fetchesUsed)
+		batchOffsets := make([]int, batchSize)
+		for i := range batchSize {
+			batchOffsets[i] = next + i*maxUpstreamPlaylistLimit
 		}
-		next = *page.Next
+		fetchesUsed += batchSize
+
+		type fetchResult struct {
+			page domain.PlaylistPage
+			err  error
+		}
+		results := make([]chan fetchResult, batchSize)
+		batchCtx, cancelBatch := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+
+		for i, batchOffset := range batchOffsets {
+			ch := make(chan fetchResult, 1)
+			results[i] = ch
+			wg.Add(1)
+			go func(off int, out chan<- fetchResult) {
+				defer wg.Done()
+				p, err := s.provider.ListPlaylists(batchCtx, accessToken, spotifyUserID, off, maxUpstreamPlaylistLimit)
+				out <- fetchResult{page: p, err: err}
+			}(batchOffset, ch)
+		}
+
+		for i, batchOffset := range batchOffsets {
+			res := <-results[i]
+			if res.err != nil {
+				cancelBatch()
+				wg.Wait()
+				return domain.PlaylistPage{}, res.err
+			}
+
+			filtered, done := filterBrowseablePage(res.page, batchOffset, limit)
+			if done {
+				cancelBatch()
+				wg.Wait()
+				return filtered, nil
+			}
+
+			if *res.page.Next != batchOffset+maxUpstreamPlaylistLimit {
+				cancelBatch()
+				wg.Wait()
+				next = *res.page.Next
+				standardStride = false
+				break
+			}
+			next = *res.page.Next
+		}
+
+		cancelBatch()
+		wg.Wait()
 	}
 
 	// The upstream kept reporting hidden pages; surface an empty page with the
 	// furthest known offset rather than looping indefinitely.
 	return domain.PlaylistPage{Items: nil, Next: &next}, nil
+}
+
+func filterBrowseablePage(page domain.PlaylistPage, pageOffset, limit int) (domain.PlaylistPage, bool) {
+	visible := make([]domain.Playlist, 0, min(len(page.Items), limit))
+	lastReturnedIdx := -1
+	hasMoreInPage := false
+
+	for i, playlist := range page.Items {
+		if !playlist.Browseable {
+			continue
+		}
+		if len(visible) < limit {
+			visible = append(visible, playlist)
+			lastReturnedIdx = i
+		} else {
+			hasMoreInPage = true
+			break
+		}
+	}
+
+	if len(visible) > 0 {
+		next := page.Next
+		if hasMoreInPage {
+			n := pageOffset + lastReturnedIdx + 1
+			next = &n
+		}
+		return domain.PlaylistPage{Items: visible, Next: next}, true
+	}
+
+	if page.Next == nil || *page.Next <= pageOffset {
+		return domain.PlaylistPage{Items: visible, Next: page.Next}, true
+	}
+
+	return domain.PlaylistPage{}, false
 }
 
 // ListLikedTracks returns a page of the user's Liked Songs.

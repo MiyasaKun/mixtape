@@ -3,6 +3,8 @@ package services_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -275,5 +277,339 @@ func TestListPlaylistsDoesNotRefreshTwiceForFreshToken(t *testing.T) {
 	}
 	if provider.refreshCalls != 1 {
 		t.Errorf("want a single refresh across calls, got %d", provider.refreshCalls)
+	}
+}
+
+func TestListPlaylistsScansUpstreamAtMaxPageSizeAndResumesCleanly(t *testing.T) {
+	store := connectedStore("u-1", baseTime.Add(time.Hour))
+
+	// Build a single 60-item upstream library:
+	// - indices 0..4: hidden
+	// - indices 5..14: 10 browseable (b-0..b-9)
+	// - indices 15..19: hidden
+	// - indices 20..24: 5 browseable (b-10..b-14)
+	// - indices 25..59: hidden
+	const totalItems = 60
+	library := make([]domain.Playlist, totalItems)
+	browseableIdx := 0
+	for i := range totalItems {
+		browseable := (i >= 5 && i <= 14) || (i >= 20 && i <= 24)
+		id := fmt.Sprintf("hidden-%d", i)
+		if browseable {
+			id = fmt.Sprintf("b-%d", browseableIdx)
+			browseableIdx++
+		}
+		library[i] = domain.Playlist{ID: id, Name: id, Browseable: browseable}
+	}
+
+	var requestedLimits []int
+	provider := &fakeSpotifyProvider{
+		playlistFnCtx: func(ctx context.Context, offset, limit int) (domain.PlaylistPage, error) {
+			requestedLimits = append(requestedLimits, limit)
+			if offset >= len(library) {
+				return domain.PlaylistPage{}, nil
+			}
+			end := offset + limit
+			var next *int
+			if end < len(library) {
+				n := end
+				next = &n
+			} else {
+				end = len(library)
+			}
+			return domain.PlaylistPage{Items: library[offset:end], Next: next}, nil
+		},
+	}
+	svc := services.NewSpotifyIntegrationService(provider, store, fakeEncryptor{}, fakeNow)
+
+	// Request 1: caller asks for limit 10.
+	page1, err := svc.ListPlaylists(context.Background(), "u-1", 0, 10)
+	if err != nil {
+		t.Fatalf("page1 unexpected error: %v", err)
+	}
+	if len(requestedLimits) == 0 || requestedLimits[0] != 50 {
+		t.Fatalf("want upstream queried with max page size 50, got %v", requestedLimits)
+	}
+	if len(page1.Items) != 10 {
+		t.Fatalf("want 10 items returned, got %d", len(page1.Items))
+	}
+	for i, item := range page1.Items {
+		if want := fmt.Sprintf("b-%d", i); item.ID != want {
+			t.Fatalf("page1[%d]: want %s, got %s", i, want, item.ID)
+		}
+	}
+	// Last returned item was at upstream index 14, so Next must be 15.
+	if page1.Next == nil || *page1.Next != 15 {
+		t.Fatalf("want page1.Next == 15, got %v", page1.Next)
+	}
+
+	// Request 2: resume from page1.Next (15) with limit 10.
+	page2, err := svc.ListPlaylists(context.Background(), "u-1", *page1.Next, 10)
+	if err != nil {
+		t.Fatalf("page2 unexpected error: %v", err)
+	}
+	if len(page2.Items) != 5 {
+		t.Fatalf("want remaining 5 browseable items, got %d", len(page2.Items))
+	}
+	for i, item := range page2.Items {
+		if want := fmt.Sprintf("b-%d", 10+i); item.ID != want {
+			t.Fatalf("page2[%d]: want %s, got %s", i, want, item.ID)
+		}
+	}
+	if page2.Next != nil {
+		t.Fatalf("want nil Next after exhausting library, got %d", *page2.Next)
+	}
+	for i, lim := range requestedLimits {
+		if lim != 50 {
+			t.Errorf("call %d used limit %d, want 50", i, lim)
+		}
+	}
+}
+
+func TestListPlaylistsParallelLookaheadBoundedAndOrdered(t *testing.T) {
+	store := connectedStore("u-1", baseTime.Add(time.Hour))
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var totalCalls atomic.Int32
+	var cancelledLater atomic.Bool
+
+	// Page 0 (offset 0): all hidden, standard stride -> next 50
+	// Batch 1 (offsets 50, 100, 150):
+	//   - offset 50: browseable ("pl-50"), responds after 20ms
+	//   - offset 100: browseable ("pl-100"), responds immediately (must NOT win over offset 50)
+	//   - offset 150: blocks until context cancellation (must be cancelled once offset 50 resolves)
+	provider := &fakeSpotifyProvider{
+		playlistFnCtx: func(ctx context.Context, offset, limit int) (domain.PlaylistPage, error) {
+			if limit != 50 {
+				return domain.PlaylistPage{}, fmt.Errorf("expected limit 50, got %d", limit)
+			}
+			totalCalls.Add(1)
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			switch offset {
+			case 0:
+				return domain.PlaylistPage{
+					Items: []domain.Playlist{{ID: "h-0", Browseable: false}},
+					Next:  intPtr(50),
+				}, nil
+			case 50:
+				select {
+				case <-time.After(20 * time.Millisecond):
+					return domain.PlaylistPage{
+						Items: []domain.Playlist{{ID: "pl-50", Browseable: true}},
+						Next:  intPtr(100),
+					}, nil
+				case <-ctx.Done():
+					return domain.PlaylistPage{}, ctx.Err()
+				}
+			case 100:
+				return domain.PlaylistPage{
+					Items: []domain.Playlist{{ID: "pl-100", Browseable: true}},
+					Next:  intPtr(150),
+				}, nil
+			case 150:
+				select {
+				case <-ctx.Done():
+					cancelledLater.Store(true)
+					return domain.PlaylistPage{}, ctx.Err()
+				case <-time.After(2 * time.Second):
+					return domain.PlaylistPage{
+						Items: []domain.Playlist{{ID: "pl-150", Browseable: true}},
+						Next:  intPtr(200),
+					}, nil
+				}
+			default:
+				return domain.PlaylistPage{}, fmt.Errorf("unexpected offset %d", offset)
+			}
+		},
+	}
+	svc := services.NewSpotifyIntegrationService(provider, store, fakeEncryptor{}, fakeNow)
+
+	page, err := svc.ListPlaylists(context.Background(), "u-1", 0, 50)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != "pl-50" {
+		t.Fatalf("want first browseable page in offset order (pl-50), got %+v", page.Items)
+	}
+	if got := maxInFlight.Load(); got < 2 || got > 3 {
+		t.Fatalf("want parallel lookahead concurrency in [2, 3], got %d", got)
+	}
+	if !cancelledLater.Load() {
+		t.Error("expected in-flight higher-offset request (150) to be cancelled once offset 50 resolved")
+	}
+}
+
+func TestListPlaylistsParallelLookaheadRespectsTenFetchCap(t *testing.T) {
+	store := connectedStore("u-1", baseTime.Add(time.Hour))
+	var calls atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+
+	provider := &fakeSpotifyProvider{
+		playlistFnCtx: func(ctx context.Context, offset, limit int) (domain.PlaylistPage, error) {
+			calls.Add(1)
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			time.Sleep(5 * time.Millisecond)
+			return domain.PlaylistPage{
+				Items: []domain.Playlist{{ID: fmt.Sprintf("h-%d", offset), Browseable: false}},
+				Next:  intPtr(offset + 50),
+			}, nil
+		},
+	}
+	svc := services.NewSpotifyIntegrationService(provider, store, fakeEncryptor{}, fakeNow)
+
+	page, err := svc.ListPlaylists(context.Background(), "u-1", 0, 50)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(page.Items) != 0 {
+		t.Fatalf("want empty visible page, got %+v", page.Items)
+	}
+	if page.Next == nil || *page.Next != 500 {
+		t.Fatalf("want next offset 500 after 10 pages of 50, got %v", page.Next)
+	}
+	if got := calls.Load(); got != 10 {
+		t.Fatalf("want total calls capped at 10, got %d", got)
+	}
+	if got := maxInFlight.Load(); got < 2 || got > 3 {
+		t.Fatalf("want max concurrency in [2, 3], got %d", got)
+	}
+}
+
+func TestListPlaylistsParallelLookaheadPropagatesErrorAndCancelsSiblings(t *testing.T) {
+	store := connectedStore("u-1", baseTime.Add(time.Hour))
+	wantErr := &domain.SpotifyAPIError{StatusCode: 429, Operation: "request"}
+	var cancelledSibling atomic.Bool
+
+	provider := &fakeSpotifyProvider{
+		playlistFnCtx: func(ctx context.Context, offset, limit int) (domain.PlaylistPage, error) {
+			switch offset {
+			case 0:
+				return domain.PlaylistPage{
+					Items: []domain.Playlist{{ID: "h-0", Browseable: false}},
+					Next:  intPtr(50),
+				}, nil
+			case 50:
+				return domain.PlaylistPage{}, wantErr
+			default:
+				select {
+				case <-ctx.Done():
+					cancelledSibling.Store(true)
+					return domain.PlaylistPage{}, ctx.Err()
+				case <-time.After(2 * time.Second):
+					return domain.PlaylistPage{}, nil
+				}
+			}
+		},
+	}
+	svc := services.NewSpotifyIntegrationService(provider, store, fakeEncryptor{}, fakeNow)
+
+	_, err := svc.ListPlaylists(context.Background(), "u-1", 0, 50)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("want error %v, got %v", wantErr, err)
+	}
+	if !cancelledSibling.Load() {
+		t.Error("expected sibling in-flight batch requests to be cancelled on error")
+	}
+}
+
+func TestListPlaylistsFallsBackToSequentialOnMidBatchNonStandardStride(t *testing.T) {
+	store := connectedStore("u-1", baseTime.Add(time.Hour))
+	var cancelledSibling atomic.Bool
+
+	provider := &fakeSpotifyProvider{
+		playlistFnCtx: func(ctx context.Context, offset, limit int) (domain.PlaylistPage, error) {
+			switch offset {
+			case 0:
+				return domain.PlaylistPage{
+					Items: []domain.Playlist{{ID: "h-0", Browseable: false}},
+					Next:  intPtr(50),
+				}, nil
+			case 50:
+				// Non-standard stride: jumps to 75 instead of 100.
+				return domain.PlaylistPage{
+					Items: []domain.Playlist{{ID: "h-50", Browseable: false}},
+					Next:  intPtr(75),
+				}, nil
+			case 75:
+				return domain.PlaylistPage{
+					Items: []domain.Playlist{{ID: "pl-75", Browseable: true}},
+					Next:  nil,
+				}, nil
+			default:
+				select {
+				case <-ctx.Done():
+					cancelledSibling.Store(true)
+					return domain.PlaylistPage{}, ctx.Err()
+				case <-time.After(2 * time.Second):
+					return domain.PlaylistPage{}, nil
+				}
+			}
+		},
+	}
+	svc := services.NewSpotifyIntegrationService(provider, store, fakeEncryptor{}, fakeNow)
+
+	page, err := svc.ListPlaylists(context.Background(), "u-1", 0, 50)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != "pl-75" {
+		t.Fatalf("want pl-75 from sequential fallback, got %+v", page.Items)
+	}
+	if !cancelledSibling.Load() {
+		t.Error("expected sibling batch requests to be cancelled on non-standard stride")
+	}
+}
+
+func BenchmarkListPlaylistsEightHiddenPages(b *testing.B) {
+	store := connectedStore("u-1", baseTime.Add(time.Hour))
+	const perPageLatency = 10 * time.Millisecond
+
+	provider := &fakeSpotifyProvider{
+		playlistFnCtx: func(ctx context.Context, offset, limit int) (domain.PlaylistPage, error) {
+			select {
+			case <-time.After(perPageLatency):
+			case <-ctx.Done():
+				return domain.PlaylistPage{}, ctx.Err()
+			}
+			if offset < 8*50 {
+				return domain.PlaylistPage{
+					Items: []domain.Playlist{{ID: fmt.Sprintf("hidden-%d", offset), Browseable: false}},
+					Next:  intPtr(offset + 50),
+				}, nil
+			}
+			return domain.PlaylistPage{
+				Items: []domain.Playlist{{ID: "visible-400", Name: "Visible", Browseable: true}},
+				Next:  intPtr(offset + 50),
+			}, nil
+		},
+	}
+	svc := services.NewSpotifyIntegrationService(provider, store, fakeEncryptor{}, fakeNow)
+
+	b.ResetTimer()
+	for range b.N {
+		page, err := svc.ListPlaylists(context.Background(), "u-1", 0, 50)
+		if err != nil {
+			b.Fatalf("unexpected error: %v", err)
+		}
+		if len(page.Items) != 1 || page.Items[0].ID != "visible-400" {
+			b.Fatalf("unexpected page: %+v", page)
+		}
 	}
 }

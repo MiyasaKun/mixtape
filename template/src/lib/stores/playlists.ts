@@ -1,5 +1,6 @@
 import { writable, get } from 'svelte/store';
 import type { Readable } from 'svelte/store';
+import { getPlaylists } from '../api/client.js';
 import type { Playlist } from '../api/schemas.js';
 
 /**
@@ -35,13 +36,17 @@ const empty = <T>(): PagedState<T> => ({ items: [], next: null, status: 'idle', 
 
 export function createPagedResource<T>(fetchPage: (offset: number) => Promise<Page<T>>): PagedResource<T> {
 	const store = writable<PagedState<T>>(empty<T>());
+	let generation = 0;
 
 	async function load(): Promise<void> {
+		const gen = ++generation;
 		store.set({ items: [], next: null, status: 'loading', error: '' });
 		try {
 			const page = await fetchPage(0);
+			if (gen !== generation) return;
 			store.set({ items: page.items, next: page.next, status: 'ready', error: '' });
 		} catch (error) {
+			if (gen !== generation) return;
 			store.set({ items: [], next: null, status: 'error', error: spotifyErrorCode(error) });
 		}
 	}
@@ -50,10 +55,12 @@ export function createPagedResource<T>(fetchPage: (offset: number) => Promise<Pa
 		const state = get(store);
 		if (state.status !== 'ready' || state.next === null) return;
 
+		const gen = generation;
 		const offset = state.next;
 		store.set({ ...state, status: 'loading-more', error: '' });
 		try {
 			const page = await fetchPage(offset);
+			if (gen !== generation) return;
 			store.update((value) => ({
 				items: [...value.items, ...page.items],
 				next: page.next,
@@ -61,16 +68,24 @@ export function createPagedResource<T>(fetchPage: (offset: number) => Promise<Pa
 				error: ''
 			}));
 		} catch (error) {
+			if (gen !== generation) return;
 			store.update((value) => ({ ...value, status: 'ready', error: spotifyErrorCode(error) }));
 		}
 	}
 
 	function reset(): void {
+		generation++;
 		store.set(empty<T>());
 	}
 
 	return { subscribe: store.subscribe, load, loadMore, reset };
 }
+
+/**
+ * Shared playlists list store so loaded pages and the `next` offset survive
+ * navigating into `/playlists/[id]` and back without re-fetching from offset 0.
+ */
+export const playlistsResource: PagedResource<Playlist> = createPagedResource((offset) => getPlaylists(offset, 50));
 
 const catalog = new Map<string, Playlist>();
 
@@ -86,6 +101,12 @@ export function rememberPlaylists(items: Playlist[]): void {
 /** Returns a previously remembered playlist summary, if any. */
 export function cachedPlaylist(id: string): Playlist | undefined {
 	return catalog.get(id);
+}
+
+/** Resets the shared playlists store and clears cached playlist summaries. */
+export function resetPlaylists(): void {
+	playlistsResource.reset();
+	catalog.clear();
 }
 
 /** Maps a backend `ApiError` message to a small, translatable UI state. */
