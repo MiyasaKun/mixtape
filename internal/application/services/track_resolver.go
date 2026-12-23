@@ -169,6 +169,17 @@ func ExtractSpotifyTrackID(rawURL string) string {
 // against YouTube via yt-dlp, returning up to 5 candidates. It also returns
 // the track's Spotify album image so the /nowplaying panel can show it.
 func (s *TrackResolverService) SpotifyYouTubeOptions(ctx context.Context, spotifyURL string) ([]Track, string, error) {
+	return s.SpotifyYouTubeOptionsWithLimit(ctx, spotifyURL, spotifyChoiceCount)
+}
+
+// SpotifyYouTubeOptionsWithLimit resolves a Spotify track link into up to
+// limit candidate YouTube tracks plus the track's Spotify album image URL.
+// Non-positive limits default to spotifyChoiceCount.
+func (s *TrackResolverService) SpotifyYouTubeOptionsWithLimit(ctx context.Context, spotifyURL string, limit int) ([]Track, string, error) {
+	if limit <= 0 {
+		limit = spotifyChoiceCount
+	}
+
 	trackID := ExtractSpotifyTrackID(spotifyURL)
 	if trackID == "" {
 		return nil, "", errors.New("only Spotify track links are supported, e.g. https://open.spotify.com/track/<id>")
@@ -189,7 +200,7 @@ func (s *TrackResolverService) SpotifyYouTubeOptions(ctx context.Context, spotif
 	}
 	query += spTrack.Title
 
-	candidates, err := s.youtubeSearch.Search(ctx, query, spotifyChoiceCount)
+	candidates, err := s.youtubeSearch.Search(ctx, query, limit)
 	if err != nil {
 		s.logger.Warn("youtube search for spotify candidates failed", "query", query, "error", err)
 		return nil, "", fmt.Errorf("failed to search youtube: %w", err)

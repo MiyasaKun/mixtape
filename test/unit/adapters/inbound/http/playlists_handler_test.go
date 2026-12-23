@@ -57,6 +57,12 @@ func connectedConn(userID string) domain.SpotifyConnection {
 
 func newPlaylistApp(t *testing.T, provider *playlistProvider, store *stubStore) (*fiber.App, string) {
 	t.Helper()
+	app, session, _ := newPlaylistAppWithUsers(t, provider, store)
+	return app, session
+}
+
+func newPlaylistAppWithUsers(t *testing.T, provider *playlistProvider, store *stubStore) (*fiber.App, string, *stubUsers) {
+	t.Helper()
 
 	users := &stubUsers{byGoogle: map[string]domain.User{}, byID: map[string]domain.User{}}
 	sessions := &stubSessions{byID: map[string]domain.Session{}}
@@ -70,10 +76,10 @@ func newPlaylistApp(t *testing.T, provider *playlistProvider, store *stubStore) 
 	}
 
 	app := fiber.New()
-	app.Get("/api/spotify/playlists", middleware.RequireAuth(authSvc), h.ListPlaylists)
-	app.Get("/api/spotify/playlists/:id/tracks", middleware.RequireAuth(authSvc), h.ListPlaylistTracks)
-	app.Get("/api/spotify/liked", middleware.RequireAuth(authSvc), h.ListLikedTracks)
-	return app, session.ID
+	app.Get("/api/spotify/playlists", middleware.RequireSession(authSvc), h.ListPlaylists)
+	app.Get("/api/spotify/playlists/:id/tracks", middleware.RequireSession(authSvc), h.ListPlaylistTracks)
+	app.Get("/api/spotify/liked", middleware.RequireSession(authSvc), h.ListLikedTracks)
+	return app, session.ID, users
 }
 
 func TestPlaylistRoutesRequireSession(t *testing.T) {
@@ -261,5 +267,22 @@ func TestReconnectRequiredReturnsConflict(t *testing.T) {
 	}
 	if payload.Error != "spotify_reconnect_required" {
 		t.Errorf("want spotify_reconnect_required, got %q", payload.Error)
+	}
+}
+
+func TestPlaylistRoutesSkipUserLookup(t *testing.T) {
+	provider := &playlistProvider{}
+	store := &stubStore{saved: map[string]domain.SpotifyConnection{"u-google-1": connectedConn("u-google-1")}}
+	app, session, users := newPlaylistAppWithUsers(t, provider, store)
+
+	for _, target := range []string{"/api/spotify/playlists", "/api/spotify/playlists/pl-9/tracks", "/api/spotify/liked"} {
+		resp := do(t, app, http.MethodGet, target,
+			map[string]string{authhandlers.SessionCookieName: session}, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: want 200, got %d", target, resp.StatusCode)
+		}
+	}
+	if users.byIDCalls != 0 {
+		t.Fatalf("want 0 user lookups across playlist routes, got %d", users.byIDCalls)
 	}
 }

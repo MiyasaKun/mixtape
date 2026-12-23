@@ -72,6 +72,7 @@ export function createPagedResource<T>(fetchPage: (offset: number) => Promise<Pa
 	return { subscribe: store.subscribe, load, loadMore, reset };
 }
 
+export const MAX_CATALOG_SIZE = 500;
 const catalog = new Map<string, Playlist>();
 
 /**
@@ -80,7 +81,16 @@ const catalog = new Map<string, Playlist>();
  * and falls back to a generic header.
  */
 export function rememberPlaylists(items: Playlist[]): void {
-	for (const item of items) catalog.set(item.id, item);
+	for (const item of items) {
+		if (catalog.has(item.id)) {
+			catalog.delete(item.id);
+		}
+		catalog.set(item.id, item);
+		if (catalog.size > MAX_CATALOG_SIZE) {
+			const oldestKey = catalog.keys().next().value;
+			if (oldestKey !== undefined) catalog.delete(oldestKey);
+		}
+	}
 }
 
 /** Returns a previously remembered playlist summary, if any. */

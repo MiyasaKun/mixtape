@@ -21,8 +21,9 @@ import (
 // --- fakes ---
 
 type stubUsers struct {
-	byGoogle map[string]domain.User
-	byID     map[string]domain.User
+	byGoogle  map[string]domain.User
+	byID      map[string]domain.User
+	byIDCalls int
 }
 
 func (s *stubUsers) UpsertByGoogleID(ctx context.Context, profile domain.GoogleProfile) (domain.User, error) {
@@ -47,6 +48,7 @@ func (s *stubUsers) UpdateSpotifyAutoplay(ctx context.Context, id string, enable
 }
 
 func (s *stubUsers) ByID(ctx context.Context, id string) (domain.User, error) {
+	s.byIDCalls++
 	u, ok := s.byID[id]
 	if !ok {
 		return domain.User{}, domain.ErrUserNotFound
@@ -145,6 +147,12 @@ func (stubEncryptor) Decrypt(c string) (string, error) { return strings.TrimPref
 
 func newTestApp(t *testing.T) *fiber.App {
 	t.Helper()
+	app, _, _ := newTestAppWithDeps(t)
+	return app
+}
+
+func newTestAppWithDeps(t *testing.T) (*fiber.App, *stubUsers, *stubSessions) {
+	t.Helper()
 
 	users := &stubUsers{byGoogle: map[string]domain.User{}, byID: map[string]domain.User{}}
 	sessions := &stubSessions{byID: map[string]domain.Session{}}
@@ -155,9 +163,13 @@ func newTestApp(t *testing.T) *fiber.App {
 	app := fiber.New()
 	app.Get("/api/auth/google/url", h.GoogleURL)
 	app.Get("/api/auth/google/callback", h.GoogleCallback)
+	app.Get("/api/auth/spotify/url", middleware.RequireSession(authSvc), h.SpotifyURL)
+	app.Get("/api/auth/spotify/callback", middleware.RequireSession(authSvc), h.SpotifyCallback)
+	app.Delete("/api/auth/spotify", middleware.RequireSession(authSvc), h.SpotifyDisconnect)
 	app.Post("/api/auth/logout", h.Logout)
 	app.Get("/api/auth/me", middleware.RequireAuth(authSvc), h.Me)
-	return app
+	app.Put("/api/auth/me/preferences", middleware.RequireAuth(authSvc), h.UpdatePreferences)
+	return app, users, sessions
 }
 
 func do(t *testing.T, app *fiber.App, method, target string, cookies map[string]string, body io.Reader) *http.Response {
@@ -271,5 +283,120 @@ func TestMeReturnsSignedInAccount(t *testing.T) {
 	}
 	if payload.Picture != "https://example.com/photo.jpg" {
 		t.Errorf("want the Google picture, got %q", payload.Picture)
+	}
+}
+
+func TestSpotifyAuthRoutesSkipUserLookup(t *testing.T) {
+	app, users, _ := newTestAppWithDeps(t)
+
+	cb := do(t, app, http.MethodGet, "/api/auth/google/callback?code=abc&state=match",
+		map[string]string{authhandlers.GoogleStateCookie: "match"}, nil)
+	session := cookieValue(t, cb, authhandlers.SessionCookieName)
+	if session == "" {
+		t.Fatal("no session cookie from callback")
+	}
+
+	// GET /api/auth/spotify/url
+	urlResp := do(t, app, http.MethodGet, "/api/auth/spotify/url",
+		map[string]string{authhandlers.SessionCookieName: session}, nil)
+	if urlResp.StatusCode != http.StatusOK {
+		t.Fatalf("spotify/url: want 200, got %d", urlResp.StatusCode)
+	}
+	if users.byIDCalls != 0 {
+		t.Fatalf("spotify/url: want 0 user lookups, got %d", users.byIDCalls)
+	}
+	state := cookieValue(t, urlResp, authhandlers.SpotifyStateCookie)
+	if state == "" {
+		t.Fatal("spotify/url: want state cookie")
+	}
+
+	// GET /api/auth/spotify/callback
+	spCB := do(t, app, http.MethodGet, "/api/auth/spotify/callback?code=sp-code&state="+state,
+		map[string]string{
+			authhandlers.SessionCookieName:  session,
+			authhandlers.SpotifyStateCookie: state,
+		}, nil)
+	if spCB.StatusCode != http.StatusFound {
+		t.Fatalf("spotify/callback: want 302, got %d", spCB.StatusCode)
+	}
+	if users.byIDCalls != 0 {
+		t.Fatalf("spotify/callback: want 0 user lookups, got %d", users.byIDCalls)
+	}
+
+	// DELETE /api/auth/spotify
+	disc := do(t, app, http.MethodDelete, "/api/auth/spotify",
+		map[string]string{authhandlers.SessionCookieName: session}, nil)
+	if disc.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/auth/spotify: want 200, got %d", disc.StatusCode)
+	}
+	if users.byIDCalls != 0 {
+		t.Fatalf("DELETE /api/auth/spotify: want 0 user lookups, got %d", users.byIDCalls)
+	}
+}
+
+func TestProfileRoutesLoadUserOnce(t *testing.T) {
+	app, users, _ := newTestAppWithDeps(t)
+
+	cb := do(t, app, http.MethodGet, "/api/auth/google/callback?code=abc&state=match",
+		map[string]string{authhandlers.GoogleStateCookie: "match"}, nil)
+	session := cookieValue(t, cb, authhandlers.SessionCookieName)
+
+	me := do(t, app, http.MethodGet, "/api/auth/me",
+		map[string]string{authhandlers.SessionCookieName: session}, nil)
+	if me.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/auth/me: want 200, got %d", me.StatusCode)
+	}
+	if users.byIDCalls != 1 {
+		t.Fatalf("GET /api/auth/me: want 1 user lookup, got %d", users.byIDCalls)
+	}
+
+	users.byIDCalls = 0
+	prefs := do(t, app, http.MethodPut, "/api/auth/me/preferences",
+		map[string]string{authhandlers.SessionCookieName: session},
+		strings.NewReader(`{"spotifyAutoplay":true}`))
+	if prefs.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/auth/me/preferences: want 200, got %d", prefs.StatusCode)
+	}
+	if users.byIDCalls != 1 {
+		t.Fatalf("PUT /api/auth/me/preferences: want 1 user lookup, got %d", users.byIDCalls)
+	}
+}
+
+func TestRequireSessionRejectsInvalidAndExpiredSessions(t *testing.T) {
+	app, users, sessions := newTestAppWithDeps(t)
+	sessions.byID["expired-sess"] = domain.Session{
+		ID:        "expired-sess",
+		UserID:    "u-google-1",
+		ExpiresAt: time.Now().Add(-time.Minute),
+	}
+
+	cases := []struct {
+		name    string
+		cookies map[string]string
+	}{
+		{name: "missing cookie", cookies: nil},
+		{name: "unknown session", cookies: map[string]string{authhandlers.SessionCookieName: "does-not-exist"}},
+		{name: "expired session", cookies: map[string]string{authhandlers.SessionCookieName: "expired-sess"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := do(t, app, http.MethodGet, "/api/auth/spotify/url", tc.cookies, nil)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("want 401, got %d", resp.StatusCode)
+			}
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if payload.Error != "unauthorized" {
+				t.Errorf("want error=unauthorized, got %q", payload.Error)
+			}
+		})
+	}
+	if users.byIDCalls != 0 {
+		t.Errorf("want 0 user lookups on rejected sessions, got %d", users.byIDCalls)
 	}
 }

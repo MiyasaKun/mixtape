@@ -19,6 +19,8 @@ const (
 	SpotifyStateCookie = "mixtape_spotify_state"
 	// UserLocalsKey is where RequireAuth stores the signed-in account.
 	UserLocalsKey = "mixtape_user"
+	// SessionLocalsKey is where RequireSession stores the validated session.
+	SessionLocalsKey = "mixtape_session"
 )
 
 // AuthHandler serves the sign-in, session, and Spotify-connection routes.
@@ -136,12 +138,12 @@ func (h *AuthHandler) SpotifyCallback(c fiber.Ctx) error {
 	}
 	h.clearCookie(c, SpotifyStateCookie)
 
-	user, ok := c.Locals(UserLocalsKey).(domain.User)
+	session, ok := c.Locals(SessionLocalsKey).(domain.Session)
 	if !ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
 
-	if err := h.spotify.Connect(c.Context(), user.ID, code, h.spotifyRedirectURI); err != nil {
+	if err := h.spotify.Connect(c.Context(), session.UserID, code, h.spotifyRedirectURI); err != nil {
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "could not connect Spotify"})
 	}
 	return c.Redirect().Status(fiber.StatusFound).To("/settings")
@@ -149,11 +151,11 @@ func (h *AuthHandler) SpotifyCallback(c fiber.Ctx) error {
 
 // SpotifyDisconnect removes the signed-in user's Spotify link.
 func (h *AuthHandler) SpotifyDisconnect(c fiber.Ctx) error {
-	user, ok := c.Locals(UserLocalsKey).(domain.User)
+	session, ok := c.Locals(SessionLocalsKey).(domain.Session)
 	if !ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
-	if err := h.spotify.Disconnect(c.Context(), user.ID); err != nil {
+	if err := h.spotify.Disconnect(c.Context(), session.UserID); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "could not disconnect Spotify"})
 	}
 	return c.JSON(fiber.Map{"status": "ok"})

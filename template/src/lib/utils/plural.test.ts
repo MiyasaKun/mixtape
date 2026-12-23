@@ -39,3 +39,44 @@ describe('trackCount', () => {
 		expect(trackCount(234, 'en')).toBe('OTHER:234');
 	});
 });
+
+describe('Intl.PluralRules caching', () => {
+	it('constructs Intl.PluralRules once per locale across repeated trackCount calls', async () => {
+		vi.resetModules();
+		const OriginalPluralRules = Intl.PluralRules;
+		let constructions = 0;
+		const spy = vi.spyOn(Intl, 'PluralRules').mockImplementation(function (
+			this: Intl.PluralRules,
+			locales?: Intl.LocalesArgument,
+			options?: Intl.PluralRulesOptions
+		) {
+			constructions++;
+			return new OriginalPluralRules(locales, options);
+		} as unknown as typeof Intl.PluralRules);
+
+		try {
+			const fresh = await import('./plural.js');
+
+			expect(fresh.trackCount(1, 'en')).toBe('ONE');
+			expect(fresh.trackCount(0, 'en')).toBe('OTHER:0');
+			expect(fresh.trackCount(42, 'en')).toBe('OTHER:42');
+			expect(fresh.trackCount(100, 'en')).toBe('OTHER:100');
+			expect(constructions).toBe(1);
+
+			expect(fresh.trackCount(1, 'de')).toBe('ONE');
+			expect(fresh.trackCount(2, 'de')).toBe('OTHER:2');
+			expect(constructions).toBe(2);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it('throws RangeError for invalid locales without poisoning the cache', async () => {
+		vi.resetModules();
+		const fresh = await import('./plural.js');
+
+		expect(() => fresh.pluralCategory(1, 'invalid_locale_!!!')).toThrow(RangeError);
+		expect(() => fresh.pluralCategory(1, 'invalid_locale_!!!')).toThrow(RangeError);
+		expect(fresh.trackCount(1, 'en')).toBe('ONE');
+	});
+});

@@ -110,6 +110,60 @@ func TestSpotifyYouTubeOptionsSearchesYouTubeForTrack(t *testing.T) {
 	}
 }
 
+func TestSpotifyYouTubeOptionsWithLimitBoundsSearchCount(t *testing.T) {
+	t.Run("limit 1 requests ytsearch1", func(t *testing.T) {
+		var gotArgs []string
+		ytRunner := func(ctx context.Context, args ...string) ([]byte, error) {
+			gotArgs = append([]string(nil), args...)
+			return json.Marshal(map[string]any{
+				"entries": []any{
+					map[string]any{
+						"id":          "vid-1",
+						"title":       "Nightcall (Official Audio)",
+						"channel":     "Kavinsky",
+						"duration":    258,
+						"thumbnail":   "https://i.ytimg.com/vi/vid-1/hqdefault.jpg",
+						"webpage_url": "https://www.youtube.com/watch?v=vid-1",
+					},
+				},
+			})
+		}
+
+		resolver := newSpotifyResolver(t, ytRunner)
+
+		tracks, coverURL, err := resolver.SpotifyYouTubeOptionsWithLimit(context.Background(), "https://open.spotify.com/track/tr-1", 1)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(gotArgs) != 4 || gotArgs[0] != "--no-playlist" || gotArgs[1] != "--flat-playlist" || gotArgs[2] != "-J" || gotArgs[3] != "ytsearch1:Kavinsky - Nightcall" {
+			t.Fatalf("unexpected yt-dlp args: %v", gotArgs)
+		}
+		if coverURL != "https://i.scdn.co/outrun.jpg" {
+			t.Errorf("coverURL = %q, want spotify album image", coverURL)
+		}
+		if len(tracks) != 1 || tracks[0].URL != "https://www.youtube.com/watch?v=vid-1" {
+			t.Fatalf("unexpected tracks: %+v", tracks)
+		}
+	})
+
+	t.Run("non-positive limit defaults to ytsearch5", func(t *testing.T) {
+		var gotArgs []string
+		ytRunner := func(ctx context.Context, args ...string) ([]byte, error) {
+			gotArgs = append([]string(nil), args...)
+			return json.Marshal(map[string]any{"entries": []any{}})
+		}
+
+		resolver := newSpotifyResolver(t, ytRunner)
+
+		if _, _, err := resolver.SpotifyYouTubeOptionsWithLimit(context.Background(), "https://open.spotify.com/track/tr-1", 0); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(gotArgs) != 4 || gotArgs[3] != "ytsearch5:Kavinsky - Nightcall" {
+			t.Fatalf("unexpected yt-dlp args: %v", gotArgs)
+		}
+	})
+}
+
 func TestSpotifyYouTubeOptionsRejectsNonTrackURLs(t *testing.T) {
 	resolver := newSpotifyResolver(t, nil)
 

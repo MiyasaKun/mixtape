@@ -59,17 +59,28 @@ func (r *UserRepository) UpsertByGoogleID(ctx context.Context, profile domain.Go
 	return toDomainUser(stored), nil
 }
 
-// ByID returns the account plus its Spotify connection state.
+type userWithConnectionRow struct {
+	userModel
+	SpotifyConnected bool `gorm:"column:spotify_connected"`
+}
+
+// ByID returns the account plus its Spotify connection state in a single query.
 func (r *UserRepository) ByID(ctx context.Context, id string) (domain.User, error) {
-	var record userModel
-	err := r.db.WithContext(ctx).Preload("Connection").Where("id = ?", id).First(&record).Error
+	var row userWithConnectionRow
+	err := r.db.WithContext(ctx).
+		Table("users").
+		Select("users.*, EXISTS (SELECT 1 FROM spotify_connections WHERE spotify_connections.user_id = users.id) AS spotify_connected").
+		Where("users.id = ?", id).
+		Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return domain.User{}, domain.ErrUserNotFound
 	}
 	if err != nil {
 		return domain.User{}, fmt.Errorf("get user: %w", err)
 	}
-	return toDomainUser(record), nil
+	user := toDomainUser(row.userModel)
+	user.SpotifyConnected = row.SpotifyConnected
+	return user, nil
 }
 
 // UpdateSpotifyAutoplay persists the account-level autoplay preference.

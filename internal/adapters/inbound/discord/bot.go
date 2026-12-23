@@ -275,7 +275,7 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 	// Playback involves yt-dlp and ffmpeg; do not block the event loop.
 	go func() {
 		var content string
-		result, err := b.musicPlayback.PlayWithCover(context.Background(), guildID, chosen.URL, coverURL)
+		result, err := b.musicPlayback.PlayTrack(context.Background(), guildID, &chosen, coverURL)
 		if err != nil {
 			b.logger.Error("failed to play selected spotify track", "error", err)
 			content = "❌ Failed to play: " + err.Error()
