@@ -42,6 +42,12 @@ func (s *stubWebPlayback) EnqueueSpotify(ctx context.Context, guildID, spotifyUR
 
 func newPlaybackApp(t *testing.T, playback *stubWebPlayback, guilds stubVoiceGuilds) (*fiber.App, string) {
 	t.Helper()
+	app, session, _ := newPlaybackAppWithUsers(t, playback, guilds)
+	return app, session
+}
+
+func newPlaybackAppWithUsers(t *testing.T, playback *stubWebPlayback, guilds stubVoiceGuilds) (*fiber.App, string, *stubUsers) {
+	t.Helper()
 
 	users := &stubUsers{byGoogle: map[string]domain.User{}, byID: map[string]domain.User{}}
 	sessions := &stubSessions{byID: map[string]domain.Session{}}
@@ -54,9 +60,9 @@ func newPlaybackApp(t *testing.T, playback *stubWebPlayback, guilds stubVoiceGui
 	}
 
 	app := fiber.New()
-	app.Get("/api/guilds/active", middleware.RequireAuth(authSvc), h.ActiveGuilds)
-	app.Post("/api/guilds/:guildId/playback/play", middleware.RequireAuth(authSvc), h.PlaySpotify)
-	return app, session.ID
+	app.Get("/api/guilds/active", middleware.RequireSession(authSvc), h.ActiveGuilds)
+	app.Post("/api/guilds/:guildId/playback/play", middleware.RequireSession(authSvc), h.PlaySpotify)
+	return app, session.ID, users
 }
 
 func TestActiveGuildsRequiresSession(t *testing.T) {
@@ -173,5 +179,31 @@ func TestPlaySpotifyMapsPlaybackErrors(t *testing.T) {
 				t.Errorf("want %q, got %q", tc.wantError, payload.Error)
 			}
 		})
+	}
+}
+
+func TestPlaybackRoutesSkipUserLookup(t *testing.T) {
+	playback := &stubWebPlayback{result: &services.PlaybackResult{
+		Track:    &services.Track{Title: "Nightcall"},
+		Started:  true,
+		Position: 1,
+	}}
+	app, session, users := newPlaybackAppWithUsers(t, playback, stubVoiceGuilds{guilds: []ports.VoiceGuild{{ID: "g-1", Name: "Studio"}}})
+
+	active := do(t, app, http.MethodGet, "/api/guilds/active",
+		map[string]string{authhandlers.SessionCookieName: session}, nil)
+	if active.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/guilds/active: want 200, got %d", active.StatusCode)
+	}
+
+	play := do(t, app, http.MethodPost, "/api/guilds/g-1/playback/play",
+		map[string]string{authhandlers.SessionCookieName: session},
+		strings.NewReader(`{"url":"https://open.spotify.com/track/abc"}`))
+	if play.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/guilds/g-1/playback/play: want 200, got %d", play.StatusCode)
+	}
+
+	if users.byIDCalls != 0 {
+		t.Fatalf("want 0 user lookups across playback routes, got %d", users.byIDCalls)
 	}
 }

@@ -36,7 +36,7 @@ type activeGuildResponse struct {
 
 // ActiveGuilds lists the guilds the bot is currently connected to in voice.
 func (h *PlaybackHandler) ActiveGuilds(c fiber.Ctx) error {
-	if _, ok := c.Locals(UserLocalsKey).(domain.User); !ok {
+	if _, ok := c.Locals(SessionLocalsKey).(domain.Session); !ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
 
@@ -62,7 +62,7 @@ type playTrackResponse struct {
 // PlaySpotify resolves a Spotify track and sends it to the chosen guild's
 // queue, starting playback when the guild is idle.
 func (h *PlaybackHandler) PlaySpotify(c fiber.Ctx) error {
-	if _, ok := c.Locals(UserLocalsKey).(domain.User); !ok {
+	if _, ok := c.Locals(SessionLocalsKey).(domain.Session); !ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
 

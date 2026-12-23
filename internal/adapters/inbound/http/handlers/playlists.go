@@ -29,13 +29,13 @@ func NewPlaylistHandler(spotify *services.SpotifyIntegrationService) *PlaylistHa
 
 // ListPlaylists returns a page of the user's followed and owned playlists.
 func (h *PlaylistHandler) ListPlaylists(c fiber.Ctx) error {
-	user, ok := c.Locals(UserLocalsKey).(domain.User)
+	session, ok := c.Locals(SessionLocalsKey).(domain.Session)
 	if !ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
 
 	offset, limit := pagination(c, defaultPlaylistLimit, maxPlaylistLimit)
-	page, err := h.spotify.ListPlaylists(c.Context(), user.ID, offset, limit)
+	page, err := h.spotify.ListPlaylists(c.Context(), session.UserID, offset, limit)
 	if err != nil {
 		return spotifyError(c, err)
 	}
@@ -44,13 +44,13 @@ func (h *PlaylistHandler) ListPlaylists(c fiber.Ctx) error {
 
 // ListLikedTracks returns a page of the user's Liked Songs.
 func (h *PlaylistHandler) ListLikedTracks(c fiber.Ctx) error {
-	user, ok := c.Locals(UserLocalsKey).(domain.User)
+	session, ok := c.Locals(SessionLocalsKey).(domain.Session)
 	if !ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
 
 	offset, limit := pagination(c, defaultTrackLimit, maxTrackLimit)
-	page, err := h.spotify.ListLikedTracks(c.Context(), user.ID, offset, limit)
+	page, err := h.spotify.ListLikedTracks(c.Context(), session.UserID, offset, limit)
 	if err != nil {
 		return spotifyError(c, err)
 	}
@@ -59,13 +59,13 @@ func (h *PlaylistHandler) ListLikedTracks(c fiber.Ctx) error {
 
 // ListPlaylistTracks returns a page of tracks in a single playlist.
 func (h *PlaylistHandler) ListPlaylistTracks(c fiber.Ctx) error {
-	user, ok := c.Locals(UserLocalsKey).(domain.User)
+	session, ok := c.Locals(SessionLocalsKey).(domain.Session)
 	if !ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
 
 	offset, limit := pagination(c, defaultTrackLimit, maxTrackLimit)
-	page, err := h.spotify.ListPlaylistTracks(c.Context(), user.ID, c.Params("id"), offset, limit)
+	page, err := h.spotify.ListPlaylistTracks(c.Context(), session.UserID, c.Params("id"), offset, limit)
 	if err != nil {
 		return spotifyError(c, err)
 	}
