@@ -18,15 +18,23 @@ import (
 const queueKeyPrefix = "mixtape:queue:"
 
 // QueueService manages per-guild play queues, persisted as JSON blobs in
-// Redis. Each guild's queue is keyed by mixtape:queue:{guildID}. A mutex
-// serializes read-modify-write operations so concurrent updates from
-// commands and the playback loop cannot clobber each other.
+// Redis. Each guild's queue is keyed by mixtape:queue:{guildID}. Per-guild
+// read-write locks serialize read-modify-write operations within a guild
+// without blocking unrelated guilds or serializing concurrent reads.
 type QueueService struct {
 	cache   *redis.Redis
 	logger  *logging.Logger
 	metrics ports.Metrics
 
-	mu sync.Mutex
+	mu    sync.Mutex
+	locks map[string]*guildLock
+}
+
+// guildLock pairs a per-guild read-write mutex with an active reference count
+// guarded by QueueService.mu so unused entries are cleaned up safely.
+type guildLock struct {
+	mu   sync.RWMutex
+	refs int
 }
 
 // NewQueueService builds a queue service backed by the given Redis cache.
@@ -38,6 +46,59 @@ func NewQueueService(cache *redis.Redis, telem ...Telemetry) *QueueService {
 		cache:   cache,
 		logger:  deps.logger,
 		metrics: deps.metrics,
+		locks:   make(map[string]*guildLock),
+	}
+}
+
+// acquireGuildLock returns the per-guild lock entry and increments its
+// reference count under s.mu. Callers must pair this with releaseGuildLock.
+func (s *QueueService) acquireGuildLock(guildID string) *guildLock {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.locks == nil {
+		s.locks = make(map[string]*guildLock)
+	}
+	lock, ok := s.locks[guildID]
+	if !ok {
+		lock = &guildLock{}
+		s.locks[guildID] = lock
+	}
+	lock.refs++
+	return lock
+}
+
+// releaseGuildLock decrements the reference count for a guild lock and removes
+// it from the map when no goroutines hold or await it.
+func (s *QueueService) releaseGuildLock(guildID string, lock *guildLock) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	lock.refs--
+	if lock.refs == 0 && s.locks[guildID] == lock {
+		delete(s.locks, guildID)
+	}
+}
+
+// rlockGuild acquires a shared read lock for the given guild and returns an
+// unlock function that releases the lock and its map reference.
+func (s *QueueService) rlockGuild(guildID string) func() {
+	lock := s.acquireGuildLock(guildID)
+	lock.mu.RLock()
+	return func() {
+		lock.mu.RUnlock()
+		s.releaseGuildLock(guildID, lock)
+	}
+}
+
+// lockGuild acquires an exclusive write lock for the given guild and returns
+// an unlock function that releases the lock and its map reference.
+func (s *QueueService) lockGuild(guildID string) func() {
+	lock := s.acquireGuildLock(guildID)
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		s.releaseGuildLock(guildID, lock)
 	}
 }
 
@@ -52,24 +113,24 @@ type Queue struct {
 
 // GetQueue returns the queue for a guild, or nil if none exists yet.
 func (s *QueueService) GetQueue(ctx context.Context, guildID string) (*Queue, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.rlockGuild(guildID)
+	defer unlock()
 
 	return s.getQueue(ctx, guildID)
 }
 
 // AddToQueue appends a track to the guild's queue, creating the queue if it
-// does not exist yet.
-func (s *QueueService) AddToQueue(ctx context.Context, guildID string, track *Track) error {
+// does not exist yet, and returns the updated queue length.
+func (s *QueueService) AddToQueue(ctx context.Context, guildID string, track *Track) (int, error) {
 	log := s.logger.With("guild_id", guildID)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockGuild(guildID)
+	defer unlock()
 
 	queue, err := s.getQueue(ctx, guildID)
 	if err != nil {
 		log.Error("failed to read queue before adding track", "error", err)
-		return err
+		return 0, err
 	}
 	if queue == nil {
 		queue = &Queue{GuildID: guildID}
@@ -78,28 +139,29 @@ func (s *QueueService) AddToQueue(ctx context.Context, guildID string, track *Tr
 
 	if err := s.saveQueue(ctx, queue); err != nil {
 		log.Error("failed to persist queue after adding track", "track", track.Title, "error", err)
-		return err
+		return 0, err
 	}
 
-	s.metrics.QueueDepth(guildID, len(queue.Tracks))
-	log.Debug("track added to queue", "track", track.Title, "depth", len(queue.Tracks))
-	return nil
+	depth := len(queue.Tracks)
+	s.metrics.QueueDepth(guildID, depth)
+	log.Debug("track added to queue", "track", track.Title, "depth", depth)
+	return depth, nil
 }
 
 // SaveQueue persists a queue for the playback service after it advances to a
 // new track. Callers that modify a queue should prefer the higher-level queue
 // methods when possible.
 func (s *QueueService) SaveQueue(ctx context.Context, queue *Queue) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockGuild(queue.GuildID)
+	defer unlock()
 
 	return s.saveQueue(ctx, queue)
 }
 
 // RemoveFromQueue removes the track at the given index.
 func (s *QueueService) RemoveFromQueue(ctx context.Context, guildID string, index int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockGuild(guildID)
+	defer unlock()
 
 	queue, err := s.getQueue(ctx, guildID)
 	if err != nil {
@@ -116,6 +178,9 @@ func (s *QueueService) RemoveFromQueue(ctx context.Context, guildID string, inde
 
 // ClearQueue removes the entire queue for a guild.
 func (s *QueueService) ClearQueue(ctx context.Context, guildID string) error {
+	unlock := s.lockGuild(guildID)
+	defer unlock()
+
 	if err := s.cache.Client().Del(ctx, queueKey(guildID)).Err(); err != nil {
 		s.logger.With("guild_id", guildID).Error("failed to clear queue", "error", err)
 		return err
@@ -127,8 +192,8 @@ func (s *QueueService) ClearQueue(ctx context.Context, guildID string) error {
 
 // ShuffleQueue randomly reorders the tracks in a guild's queue.
 func (s *QueueService) ShuffleQueue(ctx context.Context, guildID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockGuild(guildID)
+	defer unlock()
 
 	queue, err := s.getQueue(ctx, guildID)
 	if err != nil {
@@ -148,8 +213,8 @@ func (s *QueueService) ShuffleQueue(ctx context.Context, guildID string) error {
 // SetLoopMode persists the loop mode ("all", "one", or "") for a guild.
 // Playback itself does not honor the mode yet.
 func (s *QueueService) SetLoopMode(ctx context.Context, guildID string, mode string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockGuild(guildID)
+	defer unlock()
 
 	queue, err := s.getQueue(ctx, guildID)
 	if err != nil {
@@ -163,7 +228,8 @@ func (s *QueueService) SetLoopMode(ctx context.Context, guildID string, mode str
 	return s.saveQueue(ctx, queue)
 }
 
-// getQueue reads and decodes the queue for a guild. Callers must hold s.mu.
+// getQueue reads and decodes the queue for a guild. Callers must hold the
+// guild's read or write lock.
 func (s *QueueService) getQueue(ctx context.Context, guildID string) (*Queue, error) {
 	raw, err := s.cache.Client().Get(ctx, queueKey(guildID)).Bytes()
 	if err != nil {
@@ -180,7 +246,8 @@ func (s *QueueService) getQueue(ctx context.Context, guildID string) (*Queue, er
 	return &queue, nil
 }
 
-// saveQueue encodes and stores the queue. Callers must hold s.mu.
+// saveQueue encodes and stores the queue. Callers must hold the guild's write
+// lock.
 func (s *QueueService) saveQueue(ctx context.Context, queue *Queue) error {
 	raw, err := json.Marshal(queue)
 	if err != nil {
