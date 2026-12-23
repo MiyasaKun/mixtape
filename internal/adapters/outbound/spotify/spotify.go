@@ -25,6 +25,19 @@ const (
 
 	maxPlaylistLimit = 50
 	maxTrackLimit    = 100
+
+	// coverArtTargetWidth selects the smallest image at least 160px wide so
+	// standard Spotify image sets (640/300/64) pick 300x300 art instead of
+	// 640x640 while staying sharp on 2x displays and header covers.
+	coverArtTargetWidth = 160
+
+	// playlistTrackFields restricts /playlists/{id}/items responses to the
+	// fields decoded by mixtape, covering both the February 2026 "item" key
+	// and the legacy "track" key.
+	playlistTrackFields = "next,items(" +
+		"item(id,name,duration_ms,artists(name),album(name,images(url,width,height)),external_urls(spotify))," +
+		"track(id,name,duration_ms,artists(name),album(name,images(url,width,height)),external_urls(spotify))" +
+		")"
 )
 
 // Option customises a Spotify adapter.
@@ -247,9 +260,7 @@ func (s *Spotify) ListPlaylists(ctx context.Context, accessToken, spotifyUserID 
 			Tracks *struct {
 				Total int `json:"total"`
 			} `json:"tracks"`
-			Images []struct {
-				URL string `json:"url"`
-			} `json:"images"`
+			Images       []spotifyImage `json:"images"`
 			ExternalURLs struct {
 				Spotify string `json:"spotify"`
 			} `json:"external_urls"`
@@ -267,10 +278,7 @@ func (s *Spotify) ListPlaylists(ctx context.Context, accessToken, spotifyUserID 
 
 	items := make([]domain.Playlist, 0, len(payload.Items))
 	for _, p := range payload.Items {
-		image := ""
-		if len(p.Images) > 0 {
-			image = p.Images[0].URL
-		}
+		image := selectImageURL(p.Images, coverArtTargetWidth)
 		trackTotal := 0
 		browseable := p.Items != nil
 		switch {
@@ -339,6 +347,7 @@ func (s *Spotify) ListPlaylistTracks(ctx context.Context, accessToken, playlistI
 	query := url.Values{
 		"limit":  {strconv.Itoa(limit)},
 		"offset": {strconv.Itoa(offset)},
+		"fields": {playlistTrackFields},
 	}
 	// February 2026: /playlists/{id}/tracks was replaced by /items.
 	endpoint := s.apiBase + "/playlists/" + url.PathEscape(playlistID) + "/items"
@@ -436,6 +445,55 @@ func (s *Spotify) profile(ctx context.Context, accessToken string) (domain.Spoti
 	return domain.SpotifyProfile{ID: payload.ID, DisplayName: payload.DisplayName}, nil
 }
 
+type spotifyImage struct {
+	URL    string `json:"url"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
+
+// selectImageURL picks the smallest image whose width is at least targetWidth.
+// When all known widths are smaller than targetWidth, it falls back to the
+// largest image; when widths are zero or absent, it falls back to the first
+// non-empty URL.
+func selectImageURL(images []spotifyImage, targetWidth int) string {
+	var (
+		firstURL      string
+		bestAtOrAbove spotifyImage
+		hasAtOrAbove  bool
+		largestBelow  spotifyImage
+		hasBelow      bool
+	)
+	for _, img := range images {
+		if img.URL == "" {
+			continue
+		}
+		if firstURL == "" {
+			firstURL = img.URL
+		}
+		if img.Width <= 0 {
+			continue
+		}
+		if img.Width >= targetWidth {
+			if !hasAtOrAbove || img.Width < bestAtOrAbove.Width {
+				bestAtOrAbove = img
+				hasAtOrAbove = true
+			}
+		} else {
+			if !hasBelow || img.Width > largestBelow.Width {
+				largestBelow = img
+				hasBelow = true
+			}
+		}
+	}
+	if hasAtOrAbove {
+		return bestAtOrAbove.URL
+	}
+	if hasBelow {
+		return largestBelow.URL
+	}
+	return firstURL
+}
+
 type spotifyTrack struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
@@ -444,10 +502,8 @@ type spotifyTrack struct {
 		Name string `json:"name"`
 	} `json:"artists"`
 	Album struct {
-		Name   string `json:"name"`
-		Images []struct {
-			URL string `json:"url"`
-		} `json:"images"`
+		Name   string         `json:"name"`
+		Images []spotifyImage `json:"images"`
 	} `json:"album"`
 	ExternalURLs struct {
 		Spotify string `json:"spotify"`
@@ -461,17 +517,13 @@ func mapTrack(t *spotifyTrack) domain.PlaylistTrack {
 			artists = append(artists, a.Name)
 		}
 	}
-	image := ""
-	if len(t.Album.Images) > 0 {
-		image = t.Album.Images[0].URL
-	}
 	return domain.PlaylistTrack{
 		ID:         t.ID,
 		Title:      t.Name,
 		Artists:    artists,
 		Album:      t.Album.Name,
 		DurationMS: t.DurationMS,
-		ImageURL:   image,
+		ImageURL:   selectImageURL(t.Album.Images, coverArtTargetWidth),
 		URL:        t.ExternalURLs.Spotify,
 	}
 }
