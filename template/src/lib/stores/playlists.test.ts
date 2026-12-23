@@ -4,6 +4,7 @@ import * as api from '../api/client.js';
 import type { AuthUser, Playlist } from '../api/schemas.js';
 import { setSpotifyAutoplay, setSpotifyConnected, signOut, user } from './auth.js';
 import {
+	MAX_CATALOG_SIZE,
 	cachedPlaylist,
 	createPagedResource,
 	playlistsResource,
@@ -11,6 +12,21 @@ import {
 	resetPlaylists,
 	spotifyErrorCode
 } from './playlists.js';
+
+function makePlaylist(id: string, name = id): Playlist {
+	return {
+		id,
+		name,
+		description: '',
+		owner: 'Ada',
+		trackCount: 12,
+		imageUrl: '',
+		url: `https://open.spotify.com/playlist/${id}`,
+		isOwned: true,
+		collaborative: false,
+		browseable: true
+	};
+}
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -111,6 +127,65 @@ describe('playlist catalogue', () => {
 
 		expect(cachedPlaylist('pl-1')?.name).toBe('Deep Focus');
 		expect(cachedPlaylist('missing')).toBeUndefined();
+	});
+
+	it('evicts the oldest entries once the catalog exceeds MAX_CATALOG_SIZE', () => {
+		const initial = Array.from({ length: MAX_CATALOG_SIZE }, (_, i) => makePlaylist(`cap-${i}`));
+		rememberPlaylists(initial);
+
+		expect(cachedPlaylist('cap-0')?.id).toBe('cap-0');
+		expect(cachedPlaylist(`cap-${MAX_CATALOG_SIZE - 1}`)?.id).toBe(`cap-${MAX_CATALOG_SIZE - 1}`);
+
+		rememberPlaylists([makePlaylist(`cap-${MAX_CATALOG_SIZE}`)]);
+
+		expect(cachedPlaylist('cap-0')).toBeUndefined();
+		expect(cachedPlaylist('cap-1')?.id).toBe('cap-1');
+		expect(cachedPlaylist(`cap-${MAX_CATALOG_SIZE}`)?.id).toBe(`cap-${MAX_CATALOG_SIZE}`);
+	});
+
+	it('refreshes insertion order when an existing playlist is re-remembered', () => {
+		const initial = Array.from({ length: MAX_CATALOG_SIZE }, (_, i) => makePlaylist(`lru-${i}`));
+		rememberPlaylists(initial);
+
+		rememberPlaylists([makePlaylist('lru-0', 'Updated Name')]);
+		rememberPlaylists([makePlaylist(`lru-${MAX_CATALOG_SIZE}`)]);
+
+		expect(cachedPlaylist('lru-0')?.name).toBe('Updated Name');
+		expect(cachedPlaylist('lru-1')).toBeUndefined();
+		expect(cachedPlaylist(`lru-${MAX_CATALOG_SIZE}`)?.id).toBe(`lru-${MAX_CATALOG_SIZE}`);
+	});
+
+	it('bounds catalog size across 20 pages of 50 playlists indexed once per page', async () => {
+		const pageCount = 20;
+		const pageSize = 50;
+		let indexedCount = 0;
+
+		const resource = createPagedResource<Playlist>(async (offset) => {
+			const items = Array.from({ length: pageSize }, (_, i) => makePlaylist(`paged-${offset + i}`));
+			indexedCount += items.length;
+			rememberPlaylists(items);
+			const nextOffset = offset + pageSize;
+			return {
+				items,
+				next: nextOffset < pageCount * pageSize ? nextOffset : null
+			};
+		});
+
+		await resource.load();
+		for (let page = 1; page < pageCount; page++) {
+			await resource.loadMore();
+		}
+
+		expect(indexedCount).toBe(pageCount * pageSize);
+		expect(get(resource).items).toHaveLength(pageCount * pageSize);
+		expect(cachedPlaylist('paged-0')).toBeUndefined();
+		expect(cachedPlaylist(`paged-${pageCount * pageSize - MAX_CATALOG_SIZE - 1}`)).toBeUndefined();
+		expect(cachedPlaylist(`paged-${pageCount * pageSize - MAX_CATALOG_SIZE}`)?.id).toBe(
+			`paged-${pageCount * pageSize - MAX_CATALOG_SIZE}`
+		);
+		expect(cachedPlaylist(`paged-${pageCount * pageSize - 1}`)?.id).toBe(
+			`paged-${pageCount * pageSize - 1}`
+		);
 	});
 });
 

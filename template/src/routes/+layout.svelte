@@ -5,8 +5,9 @@
 	import { goto } from '$app/navigation';
 	import { m } from '../paraglide/messages.js';
 	import favicon from '#lib/assets/favicon.svg';
+	import { Toaster } from 'svelte-sonner';
 	import { user, sessionLoading, isAuthenticated, loadSession } from '#lib/stores/auth.js';
-	import { initTheme } from '#lib/stores/theme.js';
+	import { initTheme, theme } from '#lib/stores/theme.js';
 	import UserMenu from '#lib/components/UserMenu.svelte';
 	import NavLink from '#lib/components/NavLink.svelte';
 
@@ -114,3 +115,5 @@
 		{/if}
 	</main>
 {/if}
+
+<Toaster theme={$theme} position="bottom-right" richColors />

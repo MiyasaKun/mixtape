@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -180,6 +181,16 @@ func TestListPlaylistTracksTargetsPlaylist(t *testing.T) {
 		if r.URL.Path != "/v1/playlists/pl-9/items" {
 			t.Errorf("want playlist items path, got %s", r.URL.Path)
 		}
+		fields := r.URL.Query().Get("fields")
+		if fields == "" {
+			t.Errorf("want fields query parameter to be set")
+		}
+		const trackSubtree = "(id,name,duration_ms,artists(name),album(name,images(url,width,height)),external_urls(spotify))"
+		for _, want := range []string{"next", "items(", "item" + trackSubtree, "track" + trackSubtree} {
+			if !strings.Contains(fields, want) {
+				t.Errorf("fields query %q missing %q", fields, want)
+			}
+		}
 		writeJSON(t, w, map[string]any{
 			"items": []any{
 				map[string]any{
@@ -263,5 +274,293 @@ func TestRefreshAccessTokenReportsReconnectOnInvalidGrant(t *testing.T) {
 	_, err := client.RefreshAccessToken(context.Background(), "revoked")
 	if !errors.Is(err, domain.ErrSpotifyReconnectRequired) {
 		t.Fatalf("want ErrSpotifyReconnectRequired, got %v", err)
+	}
+}
+
+func TestCoverArtSelectionAcrossEndpoints(t *testing.T) {
+	cases := []struct {
+		name    string
+		images  []any
+		wantURL string
+	}{
+		{
+			name: "standard descending 640 300 64 picks 300",
+			images: []any{
+				map[string]any{"url": "https://img.example/640.jpg", "width": 640, "height": 640},
+				map[string]any{"url": "https://img.example/300.jpg", "width": 300, "height": 300},
+				map[string]any{"url": "https://img.example/64.jpg", "width": 64, "height": 64},
+			},
+			wantURL: "https://img.example/300.jpg",
+		},
+		{
+			name: "unsorted image list picks smallest at or above target",
+			images: []any{
+				map[string]any{"url": "https://img.example/64.jpg", "width": 64, "height": 64},
+				map[string]any{"url": "https://img.example/640.jpg", "width": 640, "height": 640},
+				map[string]any{"url": "https://img.example/300.jpg", "width": 300, "height": 300},
+			},
+			wantURL: "https://img.example/300.jpg",
+		},
+		{
+			name: "all small images falls back to largest width",
+			images: []any{
+				map[string]any{"url": "https://img.example/64.jpg", "width": 64, "height": 64},
+				map[string]any{"url": "https://img.example/120.jpg", "width": 120, "height": 120},
+				map[string]any{"url": "https://img.example/96.jpg", "width": 96, "height": 96},
+			},
+			wantURL: "https://img.example/120.jpg",
+		},
+		{
+			name: "zero and null widths fall back to first non-empty url",
+			images: []any{
+				map[string]any{"url": "", "width": 0, "height": 0},
+				map[string]any{"url": "https://img.example/custom-first.jpg", "width": nil, "height": nil},
+				map[string]any{"url": "https://img.example/custom-second.jpg", "width": 0, "height": 0},
+			},
+			wantURL: "https://img.example/custom-first.jpg",
+		},
+		{
+			name:    "empty image slice returns empty string",
+			images:  []any{},
+			wantURL: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			trackPayload := map[string]any{
+				"id":          "tr-1",
+				"name":        "Nightcall",
+				"duration_ms": 258000,
+				"artists":     []any{map[string]any{"name": "Kavinsky"}},
+				"album": map[string]any{
+					"name":   "OutRun",
+					"images": tc.images,
+				},
+				"external_urls": map[string]any{"spotify": "https://open.spotify.com/track/tr-1"},
+			}
+
+			client := newTestSpotify(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/token":
+					writeJSON(t, w, map[string]any{"access_token": "app-token", "expires_in": 3600})
+				case "/v1/playlists/pl-1/items":
+					writeJSON(t, w, map[string]any{
+						"items": []any{map[string]any{"item": trackPayload}},
+					})
+				case "/v1/me/tracks":
+					if got := r.URL.Query().Get("fields"); got != "" {
+						t.Errorf("/me/tracks must not send fields param, got %q", got)
+					}
+					writeJSON(t, w, map[string]any{
+						"items": []any{map[string]any{"track": trackPayload}},
+					})
+				case "/v1/me/playlists":
+					if got := r.URL.Query().Get("fields"); got != "" {
+						t.Errorf("/me/playlists must not send fields param, got %q", got)
+					}
+					writeJSON(t, w, map[string]any{
+						"items": []any{
+							map[string]any{
+								"id":            "pl-1",
+								"name":          "Focus",
+								"owner":         map[string]any{"id": "u-1", "display_name": "Ada"},
+								"items":         map[string]any{"total": 1},
+								"images":        tc.images,
+								"external_urls": map[string]any{"spotify": "https://open.spotify.com/playlist/pl-1"},
+							},
+						},
+					})
+				case "/v1/tracks/tr-1":
+					writeJSON(t, w, trackPayload)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+			})
+
+			ctx := context.Background()
+
+			plTracks, err := client.ListPlaylistTracks(ctx, "access-token", "pl-1", 0, 100)
+			if err != nil {
+				t.Fatalf("ListPlaylistTracks: %v", err)
+			}
+			if got := plTracks.Items[0].ImageURL; got != tc.wantURL {
+				t.Errorf("ListPlaylistTracks ImageURL = %q, want %q", got, tc.wantURL)
+			}
+
+			liked, err := client.ListLikedTracks(ctx, "access-token", 0, 100)
+			if err != nil {
+				t.Fatalf("ListLikedTracks: %v", err)
+			}
+			if got := liked.Items[0].ImageURL; got != tc.wantURL {
+				t.Errorf("ListLikedTracks ImageURL = %q, want %q", got, tc.wantURL)
+			}
+
+			playlists, err := client.ListPlaylists(ctx, "access-token", "u-1", 0, 50)
+			if err != nil {
+				t.Fatalf("ListPlaylists: %v", err)
+			}
+			if got := playlists.Items[0].ImageURL; got != tc.wantURL {
+				t.Errorf("ListPlaylists ImageURL = %q, want %q", got, tc.wantURL)
+			}
+
+			track, err := client.GetTrack(ctx, "tr-1")
+			if err != nil {
+				t.Fatalf("GetTrack: %v", err)
+			}
+			if got := track.ImageURL; got != tc.wantURL {
+				t.Errorf("GetTrack ImageURL = %q, want %q", got, tc.wantURL)
+			}
+		})
+	}
+}
+
+func buildPlaylistTracksBenchmarkPayload(b *testing.B, count int, filtered bool) []byte {
+	b.Helper()
+
+	// Realistic 185-element available_markets list returned by unfiltered Spotify Web API.
+	markets := make([]string, 185)
+	for i := range markets {
+		markets[i] = fmt.Sprintf("%c%c", 'A'+(i/26), 'A'+(i%26))
+	}
+
+	items := make([]any, count)
+	for i := range count {
+		trackID := fmt.Sprintf("track-%03d", i)
+		albumImages := []any{
+			map[string]any{"url": fmt.Sprintf("https://i.scdn.co/image/%s-640", trackID), "width": 640, "height": 640},
+			map[string]any{"url": fmt.Sprintf("https://i.scdn.co/image/%s-300", trackID), "width": 300, "height": 300},
+			map[string]any{"url": fmt.Sprintf("https://i.scdn.co/image/%s-64", trackID), "width": 64, "height": 64},
+		}
+
+		if filtered {
+			items[i] = map[string]any{
+				"item": map[string]any{
+					"id":          trackID,
+					"name":        fmt.Sprintf("Track Title %d", i),
+					"duration_ms": 215000 + i*1000,
+					"artists":     []any{map[string]any{"name": fmt.Sprintf("Artist %d", i)}},
+					"album": map[string]any{
+						"name":   fmt.Sprintf("Album %d", i),
+						"images": albumImages,
+					},
+					"external_urls": map[string]any{"spotify": "https://open.spotify.com/track/" + trackID},
+				},
+			}
+			continue
+		}
+
+		items[i] = map[string]any{
+			"added_at": "2026-02-15T12:00:00Z",
+			"added_by": map[string]any{
+				"external_urls": map[string]any{"spotify": "https://open.spotify.com/user/testuser"},
+				"href":          "https://api.spotify.com/v1/users/testuser",
+				"id":            "testuser",
+				"type":          "user",
+				"uri":           "spotify:user:testuser",
+			},
+			"is_local":        false,
+			"primary_color":   nil,
+			"video_thumbnail": map[string]any{"url": nil},
+			"item": map[string]any{
+				"id":                trackID,
+				"name":              fmt.Sprintf("Track Title %d", i),
+				"duration_ms":       215000 + i*1000,
+				"explicit":          false,
+				"disc_number":       1,
+				"track_number":      i + 1,
+				"popularity":        72,
+				"is_local":          false,
+				"preview_url":       nil,
+				"type":              "track",
+				"uri":               "spotify:track:" + trackID,
+				"href":              "https://api.spotify.com/v1/tracks/" + trackID,
+				"available_markets": markets,
+				"external_ids":      map[string]any{"isrc": fmt.Sprintf("USRC1760%04d", i)},
+				"external_urls":     map[string]any{"spotify": "https://open.spotify.com/track/" + trackID},
+				"artists": []any{
+					map[string]any{
+						"id":            fmt.Sprintf("artist-%03d", i),
+						"name":          fmt.Sprintf("Artist %d", i),
+						"type":          "artist",
+						"uri":           fmt.Sprintf("spotify:artist:artist-%03d", i),
+						"href":          fmt.Sprintf("https://api.spotify.com/v1/artists/artist-%03d", i),
+						"external_urls": map[string]any{"spotify": fmt.Sprintf("https://open.spotify.com/artist/artist-%03d", i)},
+					},
+				},
+				"album": map[string]any{
+					"id":                     fmt.Sprintf("album-%03d", i),
+					"name":                   fmt.Sprintf("Album %d", i),
+					"album_type":             "album",
+					"release_date":           "2024-05-01",
+					"release_date_precision": "day",
+					"total_tracks":           12,
+					"type":                   "album",
+					"uri":                    fmt.Sprintf("spotify:album:album-%03d", i),
+					"href":                   fmt.Sprintf("https://api.spotify.com/v1/albums/album-%03d", i),
+					"available_markets":      markets,
+					"images":                 albumImages,
+					"external_urls":          map[string]any{"spotify": fmt.Sprintf("https://open.spotify.com/album/album-%03d", i)},
+					"artists": []any{
+						map[string]any{
+							"id":            fmt.Sprintf("artist-%03d", i),
+							"name":          fmt.Sprintf("Artist %d", i),
+							"type":          "artist",
+							"uri":           fmt.Sprintf("spotify:artist:artist-%03d", i),
+							"href":          fmt.Sprintf("https://api.spotify.com/v1/artists/artist-%03d", i),
+							"external_urls": map[string]any{"spotify": fmt.Sprintf("https://open.spotify.com/artist/artist-%03d", i)},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"items": items,
+		"next":  "https://api.spotify.com/v1/playlists/pl-bench/items?offset=100&limit=100",
+	})
+	if err != nil {
+		b.Fatalf("marshal benchmark payload: %v", err)
+	}
+	return raw
+}
+
+func BenchmarkListPlaylistTracks(b *testing.B) {
+	unfilteredPayload := buildPlaylistTracksBenchmarkPayload(b, 100, false)
+	filteredPayload := buildPlaylistTracksBenchmarkPayload(b, 100, true)
+
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "unfiltered_100_tracks", payload: unfilteredPayload},
+		{name: "filtered_100_tracks", payload: filteredPayload},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(tc.payload)
+			}))
+			defer srv.Close()
+
+			client := spotify.New("client-id", "client-secret", "http://localhost/cb", spotify.WithEndpoints(srv.URL, srv.URL+"/v1"))
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				page, err := client.ListPlaylistTracks(ctx, "access-token", "pl-bench", 0, 100)
+				if err != nil {
+					b.Fatalf("ListPlaylistTracks: %v", err)
+				}
+				if len(page.Items) != 100 {
+					b.Fatalf("want 100 tracks, got %d", len(page.Items))
+				}
+			}
+			b.ReportMetric(float64(len(tc.payload)), "payload_bytes")
+		})
 	}
 }

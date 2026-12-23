@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,10 @@ import (
 // ErrVoiceNotConnected is returned when playback needs a guild's voice
 // connection but the bot is not currently connected to one.
 var ErrVoiceNotConnected = errors.New("bot is not connected to a voice channel")
+
+// ErrInvalidTrack is returned when a caller attempts to enqueue a nil track
+// or a track without a playable URL.
+var ErrInvalidTrack = errors.New("track must be non-nil with a non-empty URL")
 
 // PlaybackQueue is the queue boundary used by playback. Keeping this
 // interface at the application boundary lets playback work with the real
@@ -143,9 +148,43 @@ func (s *MusicPlaybackService) PlayWithCover(ctx context.Context, guildID, query
 	return s.playWithCover(ctx, guildID, query, coverURL)
 }
 
+// PlayTrack queues an already-resolved track for the guild and starts playback
+// when idle, avoiding a redundant track resolution step. When coverURL is set,
+// it overrides the track's thumbnail and marks its Source as "spotify" on a
+// copy of the caller-provided track.
+func (s *MusicPlaybackService) PlayTrack(ctx context.Context, guildID string, track *Track, coverURL string) (*PlaybackResult, error) {
+	if track == nil || strings.TrimSpace(track.URL) == "" {
+		return nil, ErrInvalidTrack
+	}
+
+	copied := *track
+	p, playing, err := s.checkVoiceConn(guildID, copied.URL)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.enqueueTrack(ctx, guildID, p, playing, &copied, coverURL, copied.URL)
+}
+
 func (s *MusicPlaybackService) playWithCover(ctx context.Context, guildID, query, coverURL string) (*PlaybackResult, error) {
 	log := s.logger.With("guild_id", guildID)
 
+	p, playing, err := s.checkVoiceConn(guildID, query)
+	if err != nil {
+		return nil, err
+	}
+
+	track, err := s.trackResolver.Resolve(ctx, query)
+	if err != nil {
+		s.metrics.PlaybackFailure("resolve")
+		log.Error("play failed", "query", query, "error", err)
+		return nil, err
+	}
+
+	return s.enqueueTrack(ctx, guildID, p, playing, track, coverURL, query)
+}
+
+func (s *MusicPlaybackService) checkVoiceConn(guildID, query string) (*player, bool, error) {
 	s.mu.Lock()
 	p := s.player(guildID)
 	conn := p.conn
@@ -156,16 +195,15 @@ func (s *MusicPlaybackService) playWithCover(ctx context.Context, guildID, query
 	if conn == nil {
 		s.metrics.PlaybackFailure("not_connected")
 		err := ErrVoiceNotConnected
-		log.Error("play failed", "query", query, "error", err)
-		return nil, err
+		s.logger.With("guild_id", guildID).Error("play failed", "query", query, "error", err)
+		return nil, false, err
 	}
 
-	track, err := s.trackResolver.Resolve(ctx, query)
-	if err != nil {
-		s.metrics.PlaybackFailure("resolve")
-		log.Error("play failed", "query", query, "error", err)
-		return nil, err
-	}
+	return p, playing, nil
+}
+
+func (s *MusicPlaybackService) enqueueTrack(ctx context.Context, guildID string, p *player, playing bool, track *Track, coverURL, query string) (*PlaybackResult, error) {
+	log := s.logger.With("guild_id", guildID)
 
 	// A spotify cover means the user started playback from a spotify link:
 	// show the album art and remember the link origin.
@@ -220,12 +258,16 @@ func (s *MusicPlaybackService) Skip(ctx context.Context, guildID string) error {
 	p.gen++
 	if p.cancel != nil {
 		p.cancel()
+		p.cancel = nil
 	}
-	if p.provider != nil {
-		p.provider.Close()
-	}
+	provider := p.provider
+	p.provider = nil
 	p.playing = false
 	s.mu.Unlock()
+
+	if provider != nil {
+		provider.Close()
+	}
 
 	s.logger.With("guild_id", guildID).Info("track skipped", "track", playerTrackTitle(skipping))
 
@@ -360,9 +402,7 @@ func (s *MusicPlaybackService) advance(ctx context.Context, guildID string, expe
 	s.mu.Lock()
 	p.gen++
 	gen := p.gen
-	if p.provider != nil {
-		p.provider.Close()
-	}
+	oldProvider := p.provider
 	if p.cancel != nil {
 		p.cancel()
 	}
@@ -381,6 +421,10 @@ func (s *MusicPlaybackService) advance(ctx context.Context, guildID string, expe
 	s.resetIdleTimerLocked(guildID, p)
 	conn := p.conn
 	s.mu.Unlock()
+
+	if oldProvider != nil {
+		oldProvider.Close()
+	}
 
 	if conn == nil {
 		provider.Close()

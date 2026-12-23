@@ -3,7 +3,7 @@
 	import { m } from '../../../paraglide/messages.js';
 	import { user } from '#lib/stores/auth.js';
 	import { getLikedTracks, getPlaylistTracks, getActiveVoiceGuilds, queueSpotifyTrack, ApiError } from '#lib/api/client.js';
-	import type { ActiveGuild } from '#lib/api/client.js';
+	import type { ActiveGuild, PlaylistTrack } from '#lib/api/client.js';
 	import { cachedPlaylist, createPagedResource } from '#lib/stores/playlists.js';
 	import CoverArt from '#lib/components/CoverArt.svelte';
 	import { spotifyUrl } from '#lib/utils/spotify.js';
@@ -17,16 +17,16 @@
 		isLiked ? getLikedTracks(offset, 100) : getPlaylistTracks(id, offset, 100)
 	);
 
-	let selectedId: string | null = $state(null);
-	const selected = $derived($resource.items.find((track) => track.id === selectedId) ?? null);
+	let selected = $state<PlaylistTrack | null>(null);
+	const selectedId = $derived(selected?.id ?? null);
 
 	let sentinel = $state<HTMLDivElement | undefined>(undefined);
 
 	// (Re)load when the playlist changes or the connection becomes available.
 	$effect(() => {
 		id;
+		selected = null;
 		if (!connected) return;
-		selectedId = null;
 		resource.reset();
 		resource.load();
 	});
@@ -186,7 +186,7 @@
 					<button
 						type="button"
 						aria-pressed={selectedId === track.id}
-						onclick={() => (selectedId = selectedId === track.id ? null : track.id)}
+						onclick={() => (selected = selectedId === track.id ? null : track)}
 						class="neu-sm flex w-full items-center gap-3 p-2.5 text-left transition-colors touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--neu-accent)] {selectedId ===
 						track.id
 							? 'ring-2 ring-[var(--neu-accent)]'
@@ -250,7 +250,7 @@
 									>{m.playlists_open_spotify()}</a
 								>
 							{/if}
-							<button type="button" class="btn btn-ghost btn-sm" onclick={() => (selectedId = null)}>
+							<button type="button" class="btn btn-ghost btn-sm" onclick={() => (selected = null)}>
 								{m.close()}
 							</button>
 						</div>

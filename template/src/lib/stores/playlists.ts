@@ -34,7 +34,10 @@ export interface PagedResource<T> extends Readable<PagedState<T>> {
 
 const empty = <T>(): PagedState<T> => ({ items: [], next: null, status: 'idle', error: '' });
 
-export function createPagedResource<T>(fetchPage: (offset: number) => Promise<Page<T>>): PagedResource<T> {
+export function createPagedResource<T>(
+	fetchPage: (offset: number) => Promise<Page<T>>,
+	onPage?: (page: Page<T>) => void
+): PagedResource<T> {
 	const store = writable<PagedState<T>>(empty<T>());
 	let generation = 0;
 
@@ -44,6 +47,7 @@ export function createPagedResource<T>(fetchPage: (offset: number) => Promise<Pa
 		try {
 			const page = await fetchPage(0);
 			if (gen !== generation) return;
+			onPage?.(page);
 			store.set({ items: page.items, next: page.next, status: 'ready', error: '' });
 		} catch (error) {
 			if (gen !== generation) return;
@@ -61,6 +65,7 @@ export function createPagedResource<T>(fetchPage: (offset: number) => Promise<Pa
 		try {
 			const page = await fetchPage(offset);
 			if (gen !== generation) return;
+			onPage?.(page);
 			store.update((value) => ({
 				items: [...value.items, ...page.items],
 				next: page.next,
@@ -84,9 +89,14 @@ export function createPagedResource<T>(fetchPage: (offset: number) => Promise<Pa
 /**
  * Shared playlists list store so loaded pages and the `next` offset survive
  * navigating into `/playlists/[id]` and back without re-fetching from offset 0.
+ * Also remembers each fetched page in the catalog for the detail view header.
  */
-export const playlistsResource: PagedResource<Playlist> = createPagedResource((offset) => getPlaylists(offset, 50));
+export const playlistsResource: PagedResource<Playlist> = createPagedResource(
+	(offset) => getPlaylists(offset, 50),
+	(page) => rememberPlaylists(page.items)
+);
 
+export const MAX_CATALOG_SIZE = 500;
 const catalog = new Map<string, Playlist>();
 
 /**
@@ -95,7 +105,16 @@ const catalog = new Map<string, Playlist>();
  * and falls back to a generic header.
  */
 export function rememberPlaylists(items: Playlist[]): void {
-	for (const item of items) catalog.set(item.id, item);
+	for (const item of items) {
+		if (catalog.has(item.id)) {
+			catalog.delete(item.id);
+		}
+		catalog.set(item.id, item);
+		if (catalog.size > MAX_CATALOG_SIZE) {
+			const oldestKey = catalog.keys().next().value;
+			if (oldestKey !== undefined) catalog.delete(oldestKey);
+		}
+	}
 }
 
 /** Returns a previously remembered playlist summary, if any. */

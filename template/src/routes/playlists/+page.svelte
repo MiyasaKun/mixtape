@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { m } from '../../paraglide/messages.js';
 	import { user } from '#lib/stores/auth.js';
-	import { playlistsResource, rememberPlaylists } from '#lib/stores/playlists.js';
+	import { playlistsResource } from '#lib/stores/playlists.js';
 	import CoverArt from '#lib/components/CoverArt.svelte';
 import { trackCount } from '#lib/utils/plural.js';
 import { getLocale } from '../../paraglide/runtime.js';
@@ -10,11 +10,6 @@ import { getLocale } from '../../paraglide/runtime.js';
 	const resource = playlistsResource;
 
 	let sentinel = $state<HTMLDivElement | undefined>(undefined);
-
-	// Keep the detail view's header available after client-side navigation.
-	$effect(() => {
-		rememberPlaylists($resource.items);
-	});
 
 	// (Re)load whenever the Spotify connection becomes available.
 	$effect(() => {
