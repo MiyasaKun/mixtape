@@ -121,7 +121,7 @@ jobs:
 
       - name: Determine image tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/miyasakun/mixtape
           flavor: |
@@ -169,7 +169,7 @@ jobs:
 
       - name: Determine image tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/miyasakun/mixtape
           flavor: |
@@ -209,7 +209,7 @@ jobs:
 
       - name: Determine final image tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/miyasakun/mixtape
           tags: |
