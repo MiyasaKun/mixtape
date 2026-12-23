@@ -3,6 +3,7 @@ package services_test
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -186,4 +187,449 @@ func waitFor(t *testing.T, condition func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("condition was not met before timeout")
+}
+
+type multiGuildQueue struct {
+	mu     sync.Mutex
+	queues map[string]*services.Queue
+}
+
+func newMultiGuildQueue() *multiGuildQueue {
+	return &multiGuildQueue{queues: make(map[string]*services.Queue)}
+}
+
+func (q *multiGuildQueue) GetQueue(_ context.Context, guildID string) (*services.Queue, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	existing, ok := q.queues[guildID]
+	if !ok {
+		return nil, nil
+	}
+	cp := *existing
+	cp.Tracks = append([]*services.Track(nil), existing.Tracks...)
+	return &cp, nil
+}
+
+func (q *multiGuildQueue) AddToQueue(_ context.Context, guildID string, track *services.Track) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	existing, ok := q.queues[guildID]
+	if !ok {
+		existing = &services.Queue{GuildID: guildID}
+		q.queues[guildID] = existing
+	}
+	existing.Tracks = append(existing.Tracks, track)
+	return nil
+}
+
+func (q *multiGuildQueue) SaveQueue(_ context.Context, queue *services.Queue) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	cp := *queue
+	cp.Tracks = append([]*services.Track(nil), queue.Tracks...)
+	q.queues[queue.GuildID] = &cp
+	return nil
+}
+
+type funcStreamer struct {
+	stream func(ctx context.Context, url string) (ports.FrameProvider, error)
+}
+
+func (s *funcStreamer) Stream(ctx context.Context, url string) (ports.FrameProvider, error) {
+	return s.stream(ctx, url)
+}
+
+type blockingProvider struct {
+	done         chan struct{}
+	doneOnce     sync.Once
+	closeEntered chan struct{}
+	enterOnce    sync.Once
+	releaseClose chan struct{}
+	releaseOnce  sync.Once
+	closeDelay   time.Duration
+	closeCount   atomic.Int32
+}
+
+func newBlockingProvider() *blockingProvider {
+	return &blockingProvider{
+		done:         make(chan struct{}),
+		closeEntered: make(chan struct{}),
+		releaseClose: make(chan struct{}),
+	}
+}
+
+func newDelayedCloseProvider(delay time.Duration) *blockingProvider {
+	return &blockingProvider{
+		done:         make(chan struct{}),
+		closeEntered: make(chan struct{}),
+		closeDelay:   delay,
+	}
+}
+
+func (p *blockingProvider) ProvideFrame() ([]byte, error) {
+	return []byte{1}, nil
+}
+
+func (p *blockingProvider) Done() <-chan struct{} {
+	return p.done
+}
+
+// finish closes Done() without invoking Close(), simulating natural EOF so
+// the background auto-advance goroutine triggers advance().
+func (p *blockingProvider) finish() {
+	p.doneOnce.Do(func() { close(p.done) })
+}
+
+func (p *blockingProvider) release() {
+	if p.releaseClose != nil {
+		p.releaseOnce.Do(func() { close(p.releaseClose) })
+	}
+}
+
+func (p *blockingProvider) Close() {
+	p.closeCount.Add(1)
+	p.enterOnce.Do(func() { close(p.closeEntered) })
+	if p.closeDelay > 0 {
+		time.Sleep(p.closeDelay)
+	} else if p.releaseClose != nil {
+		<-p.releaseClose
+	}
+	p.finish()
+}
+
+func assertCrossGuildOpsUnblocked(t *testing.T, playback *services.MusicPlaybackService, otherGuildID string, wantTrack *services.Track) {
+	t.Helper()
+
+	done := make(chan error, 1)
+	go func() {
+		ctx := context.Background()
+		track, err := playback.GetCurrentTrack(ctx, otherGuildID)
+		if err != nil {
+			done <- err
+			return
+		}
+		if track != wantTrack {
+			done <- context.DeadlineExceeded
+			return
+		}
+		status, err := playback.GetPlaybackStatus(ctx, otherGuildID)
+		if err != nil {
+			done <- err
+			return
+		}
+		if status == nil || status.Track != wantTrack {
+			done <- context.DeadlineExceeded
+			return
+		}
+		playback.Touch(otherGuildID)
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("cross-guild operations failed: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("cross-guild GetCurrentTrack/GetPlaybackStatus/Touch blocked while provider.Close() was running")
+	}
+}
+
+func TestSkipReleasesMutexBeforeClosingProvider(t *testing.T) {
+	queue := newMultiGuildQueue()
+	track1 := &services.Track{ID: "track-1", Title: "Guild 1 Track", URL: "https://example.test/g1"}
+	track2 := &services.Track{ID: "track-2", Title: "Guild 2 Track", URL: "https://example.test/g2"}
+
+	blocking := newBlockingProvider()
+	otherProvider := newFakeProvider()
+
+	var mu sync.Mutex
+	providersByURL := map[string]ports.FrameProvider{
+		track1.URL: blocking,
+		track2.URL: otherProvider,
+	}
+	streamer := &funcStreamer{
+		stream: func(_ context.Context, url string) (ports.FrameProvider, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return providersByURL[url], nil
+		},
+	}
+
+	resolverTrack := track1
+	resolver := &funcResolver{resolve: func(context.Context, string) (*services.Track, error) {
+		return resolverTrack, nil
+	}}
+
+	playback := services.NewMusicPlaybackService(queue, resolver, streamer)
+	t.Cleanup(func() {
+		blocking.release()
+		playback.Disconnect(context.Background(), "guild-1")
+		playback.Disconnect(context.Background(), "guild-2")
+	})
+
+	playback.SetVoiceConn("guild-1", &fakeConn{})
+	playback.SetVoiceConn("guild-2", &fakeConn{})
+
+	if _, err := playback.Play(context.Background(), "guild-1", "q1"); err != nil {
+		t.Fatalf("Play(guild-1) error = %v", err)
+	}
+	resolverTrack = track2
+	if _, err := playback.Play(context.Background(), "guild-2", "q2"); err != nil {
+		t.Fatalf("Play(guild-2) error = %v", err)
+	}
+
+	skipErr := make(chan error, 1)
+	go func() {
+		skipErr <- playback.Skip(context.Background(), "guild-1")
+	}()
+
+	select {
+	case <-blocking.closeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("Skip() did not call provider.Close()")
+	}
+
+	assertCrossGuildOpsUnblocked(t, playback, "guild-2", track2)
+
+	// Verify concurrent Disconnect does not close the detached provider a second time.
+	disconnectDone := make(chan struct{})
+	go func() {
+		playback.Disconnect(context.Background(), "guild-1")
+		close(disconnectDone)
+	}()
+	select {
+	case <-disconnectDone:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Disconnect(guild-1) blocked while Skip was closing detached provider")
+	}
+	if got := blocking.closeCount.Load(); got != 1 {
+		t.Fatalf("provider.Close() call count = %d, want 1", got)
+	}
+
+	// Unblock Skip's provider.Close() and wait for Skip to finish.
+	blocking.release()
+	select {
+	case err := <-skipErr:
+		if err != nil {
+			t.Fatalf("Skip() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Skip() did not return after provider.Close() unblocked")
+	}
+}
+
+func TestAdvanceReleasesMutexBeforeClosingOldProvider(t *testing.T) {
+	queue := newMultiGuildQueue()
+	track1 := &services.Track{ID: "track-1", Title: "Guild 1 Track 1", URL: "https://example.test/g1-1"}
+	track2 := &services.Track{ID: "track-2", Title: "Guild 1 Track 2", URL: "https://example.test/g1-2"}
+	otherTrack := &services.Track{ID: "track-3", Title: "Guild 2 Track", URL: "https://example.test/g2"}
+
+	blocking := newBlockingProvider()
+	nextProvider := newFakeProvider()
+	otherProvider := newFakeProvider()
+
+	providersByURL := map[string]ports.FrameProvider{
+		track1.URL:     blocking,
+		track2.URL:     nextProvider,
+		otherTrack.URL: otherProvider,
+	}
+	streamer := &funcStreamer{
+		stream: func(_ context.Context, url string) (ports.FrameProvider, error) {
+			return providersByURL[url], nil
+		},
+	}
+
+	var currentResolve *services.Track
+	resolver := &funcResolver{resolve: func(context.Context, string) (*services.Track, error) {
+		return currentResolve, nil
+	}}
+
+	playback := services.NewMusicPlaybackService(queue, resolver, streamer)
+	t.Cleanup(func() {
+		blocking.release()
+		playback.Disconnect(context.Background(), "guild-1")
+		playback.Disconnect(context.Background(), "guild-2")
+	})
+
+	conn1 := &fakeConn{}
+	playback.SetVoiceConn("guild-1", conn1)
+	playback.SetVoiceConn("guild-2", &fakeConn{})
+
+	currentResolve = track1
+	if _, err := playback.Play(context.Background(), "guild-1", "q1"); err != nil {
+		t.Fatalf("Play(guild-1, track1) error = %v", err)
+	}
+	currentResolve = track2
+	if _, err := playback.Play(context.Background(), "guild-1", "q2"); err != nil {
+		t.Fatalf("Play(guild-1, track2) error = %v", err)
+	}
+	currentResolve = otherTrack
+	if _, err := playback.Play(context.Background(), "guild-2", "q3"); err != nil {
+		t.Fatalf("Play(guild-2) error = %v", err)
+	}
+
+	// End track 1 naturally so background auto-advance calls advance().
+	blocking.finish()
+
+	select {
+	case <-blocking.closeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("advance() did not call oldProvider.Close()")
+	}
+
+	// Old provider must be closed before conn.SetFrameProvider receives the new provider.
+	conn1.mu.Lock()
+	providersBeforeClose := len(conn1.providers)
+	conn1.mu.Unlock()
+	if providersBeforeClose != 1 {
+		t.Fatalf("conn1 received %d providers before oldProvider.Close() returned, want 1", providersBeforeClose)
+	}
+
+	assertCrossGuildOpsUnblocked(t, playback, "guild-2", otherTrack)
+
+	blocking.release()
+
+	waitFor(t, func() bool {
+		conn1.mu.Lock()
+		defer conn1.mu.Unlock()
+		return len(conn1.providers) == 2
+	})
+
+	current, err := playback.GetCurrentTrack(context.Background(), "guild-1")
+	if err != nil || current != track2 {
+		t.Fatalf("guild-1 current track = %v, err = %v; want %v", current, err, track2)
+	}
+}
+
+func TestAdvanceClosesOldProviderWhenConnNil(t *testing.T) {
+	queue := newMultiGuildQueue()
+	track1 := &services.Track{ID: "track-1", Title: "Track 1", URL: "https://example.test/t1"}
+	track2 := &services.Track{ID: "track-2", Title: "Track 2", URL: "https://example.test/t2"}
+
+	oldProvider := newBlockingProvider()
+	oldProvider.release()
+	newProvider := newBlockingProvider()
+	newProvider.release()
+
+	providersByURL := map[string]ports.FrameProvider{
+		track1.URL: oldProvider,
+		track2.URL: newProvider,
+	}
+	streamer := &funcStreamer{
+		stream: func(_ context.Context, url string) (ports.FrameProvider, error) {
+			return providersByURL[url], nil
+		},
+	}
+
+	var currentResolve *services.Track
+	resolver := &funcResolver{resolve: func(context.Context, string) (*services.Track, error) {
+		return currentResolve, nil
+	}}
+
+	playback := services.NewMusicPlaybackService(queue, resolver, streamer)
+	t.Cleanup(func() {
+		playback.Disconnect(context.Background(), "guild-1")
+	})
+
+	playback.SetVoiceConn("guild-1", &fakeConn{})
+	currentResolve = track1
+	if _, err := playback.Play(context.Background(), "guild-1", "q1"); err != nil {
+		t.Fatalf("Play(track1) error = %v", err)
+	}
+	currentResolve = track2
+	if _, err := playback.Play(context.Background(), "guild-1", "q2"); err != nil {
+		t.Fatalf("Play(track2) error = %v", err)
+	}
+
+	// Simulate voice connection disappearing before auto-advance completes.
+	playback.SetVoiceConn("guild-1", nil)
+	oldProvider.finish()
+
+	waitFor(t, func() bool {
+		return oldProvider.closeCount.Load() >= 1 && newProvider.closeCount.Load() >= 1
+	})
+}
+
+type funcResolver struct {
+	resolve func(ctx context.Context, query string) (*services.Track, error)
+}
+
+func (r *funcResolver) Resolve(ctx context.Context, query string) (*services.Track, error) {
+	return r.resolve(ctx, query)
+}
+
+func BenchmarkCrossGuildStatusDuringSlowSkipClose(b *testing.B) {
+	const closeDelay = 100 * time.Millisecond
+
+	queue := newMultiGuildQueue()
+	track1 := &services.Track{ID: "track-1", Title: "Guild 1 Track", URL: "https://example.test/g1"}
+	track2 := &services.Track{ID: "track-2", Title: "Guild 2 Track", URL: "https://example.test/g2"}
+
+	var (
+		mu       sync.Mutex
+		nextSlow *blockingProvider
+	)
+	streamer := &funcStreamer{
+		stream: func(_ context.Context, url string) (ports.FrameProvider, error) {
+			if url == track1.URL {
+				mu.Lock()
+				p := nextSlow
+				mu.Unlock()
+				return p, nil
+			}
+			return newFakeProvider(), nil
+		},
+	}
+
+	var resolveTrack *services.Track
+	resolver := &funcResolver{resolve: func(context.Context, string) (*services.Track, error) {
+		return resolveTrack, nil
+	}}
+
+	playback := services.NewMusicPlaybackService(queue, resolver, streamer)
+	b.Cleanup(func() {
+		playback.Disconnect(context.Background(), "guild-1")
+		playback.Disconnect(context.Background(), "guild-2")
+	})
+
+	playback.SetVoiceConn("guild-1", &fakeConn{})
+	playback.SetVoiceConn("guild-2", &fakeConn{})
+
+	resolveTrack = track2
+	if _, err := playback.Play(context.Background(), "guild-2", "q2"); err != nil {
+		b.Fatalf("Play(guild-2) error = %v", err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		slow := newDelayedCloseProvider(closeDelay)
+		mu.Lock()
+		nextSlow = slow
+		mu.Unlock()
+		resolveTrack = track1
+		if _, err := playback.Play(context.Background(), "guild-1", "q1"); err != nil {
+			b.Fatalf("Play(guild-1) error = %v", err)
+		}
+
+		skipDone := make(chan error, 1)
+		go func() {
+			skipDone <- playback.Skip(context.Background(), "guild-1")
+		}()
+		<-slow.closeEntered
+
+		b.StartTimer()
+		if _, err := playback.GetPlaybackStatus(context.Background(), "guild-2"); err != nil {
+			b.Fatalf("GetPlaybackStatus(guild-2) error = %v", err)
+		}
+		b.StopTimer()
+
+		if err := <-skipDone; err != nil {
+			b.Fatalf("Skip(guild-1) error = %v", err)
+		}
+	}
 }
