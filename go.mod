@@ -3,6 +3,7 @@ module fiber_test
 go 1.27.0
 
 require (
+	github.com/andybalholm/brotli v1.2.2
 	github.com/disgoorg/disgo v0.20.0
 	github.com/disgoorg/snowflake/v2 v2.0.3
 	github.com/gofiber/contrib/v3/swaggerui v1.0.10
@@ -26,7 +27,6 @@ require (
 )
 
 require (
-	github.com/andybalholm/brotli v1.2.2 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/disgoorg/godave v0.3.0 // indirect
