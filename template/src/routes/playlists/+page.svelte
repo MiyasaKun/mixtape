@@ -8,14 +8,14 @@ import { trackCount } from '#lib/utils/plural.js';
 import { getLocale } from '../../paraglide/runtime.js';
 
 	const connected = $derived($user?.spotifyConnected ?? false);
-	const resource = createPagedResource((offset) => getPlaylists(offset, 50));
+	// Keep the detail view's header available after client-side navigation.
+	const resource = createPagedResource(async (offset) => {
+		const page = await getPlaylists(offset, 50);
+		rememberPlaylists(page.items);
+		return page;
+	});
 
 	let sentinel = $state<HTMLDivElement | undefined>(undefined);
-
-	// Keep the detail view's header available after client-side navigation.
-	$effect(() => {
-		rememberPlaylists($resource.items);
-	});
 
 	// (Re)load whenever the Spotify connection becomes available.
 	$effect(() => {
