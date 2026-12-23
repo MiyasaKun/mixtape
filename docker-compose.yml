@@ -70,7 +70,7 @@ services:
   # Only the app + observability services run; the core services above stay
   # untouched. Telemetry flows app -> otel-collector -> (Loki | Prometheus).
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.164.0
+    image: otel/opentelemetry-collector-contrib:0.167.0
     restart: unless-stopped
     profiles: ["observability"]
     command: ["--config=/etc/otelcol/config.yaml"]
@@ -81,7 +81,7 @@ services:
       - "4318:4318"
 
   loki:
-    image: grafana/loki:3.7.10
+    image: grafana/loki:3.7.11
     restart: unless-stopped
     profiles: ["observability"]
     command: ["-config.file=/etc/loki/config.yaml"]
@@ -90,7 +90,7 @@ services:
       - loki_data:/loki
 
   prometheus:
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.17.0
     restart: unless-stopped
     profiles: ["observability"]
     command:
