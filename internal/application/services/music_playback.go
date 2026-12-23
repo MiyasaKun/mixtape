@@ -220,12 +220,16 @@ func (s *MusicPlaybackService) Skip(ctx context.Context, guildID string) error {
 	p.gen++
 	if p.cancel != nil {
 		p.cancel()
+		p.cancel = nil
 	}
-	if p.provider != nil {
-		p.provider.Close()
-	}
+	provider := p.provider
+	p.provider = nil
 	p.playing = false
 	s.mu.Unlock()
+
+	if provider != nil {
+		provider.Close()
+	}
 
 	s.logger.With("guild_id", guildID).Info("track skipped", "track", playerTrackTitle(skipping))
 
@@ -360,9 +364,7 @@ func (s *MusicPlaybackService) advance(ctx context.Context, guildID string, expe
 	s.mu.Lock()
 	p.gen++
 	gen := p.gen
-	if p.provider != nil {
-		p.provider.Close()
-	}
+	oldProvider := p.provider
 	if p.cancel != nil {
 		p.cancel()
 	}
@@ -381,6 +383,10 @@ func (s *MusicPlaybackService) advance(ctx context.Context, guildID string, expe
 	s.resetIdleTimerLocked(guildID, p)
 	conn := p.conn
 	s.mu.Unlock()
+
+	if oldProvider != nil {
+		oldProvider.Close()
+	}
 
 	if conn == nil {
 		provider.Close()
