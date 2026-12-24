@@ -34,7 +34,7 @@ services:
       - "3000:3000"
 
   postgres:
-    image: postgres:18-alpine3.23
+    image: postgres:19-alpine3.23
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${DB_USER:-user}
