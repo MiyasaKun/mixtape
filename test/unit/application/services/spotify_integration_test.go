@@ -3,6 +3,7 @@ package services_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ func (f *fakeSpotifyStore) Delete(ctx context.Context, userID string) error {
 }
 
 type fakeSpotifyProvider struct {
+	mu      sync.Mutex
 	tokens  domain.SpotifyTokens
 	profile domain.SpotifyProfile
 	err     error
@@ -51,12 +53,14 @@ type fakeSpotifyProvider struct {
 	playlists      domain.PlaylistPage
 	playlistPages  map[int]domain.PlaylistPage
 	playlistFn     func(offset int) (domain.PlaylistPage, error)
+	playlistFnCtx  func(ctx context.Context, offset, limit int) (domain.PlaylistPage, error)
 	liked          domain.TrackPage
 	tracks         domain.TrackPage
 	listErr        error
 	gotListToken   string
 	gotListUserID  string
 	gotListOffset  int
+	gotListLimit   int
 	gotLikedToken  string
 	gotTracksToken string
 	gotPlaylistID  string
@@ -78,16 +82,28 @@ func (f *fakeSpotifyProvider) RefreshAccessToken(ctx context.Context, refreshTok
 }
 
 func (f *fakeSpotifyProvider) ListPlaylists(ctx context.Context, accessToken, spotifyUserID string, offset, limit int) (domain.PlaylistPage, error) {
+	f.mu.Lock()
 	f.gotListToken = accessToken
 	f.gotListUserID = spotifyUserID
 	f.gotListOffset = offset
-	if f.playlistPages != nil {
-		return f.playlistPages[offset], f.listErr
+	f.gotListLimit = limit
+	pages := f.playlistPages
+	fn := f.playlistFn
+	fnCtx := f.playlistFnCtx
+	playlists := f.playlists
+	listErr := f.listErr
+	f.mu.Unlock()
+
+	if fnCtx != nil {
+		return fnCtx(ctx, offset, limit)
 	}
-	if f.playlistFn != nil {
-		return f.playlistFn(offset)
+	if pages != nil {
+		return pages[offset], listErr
 	}
-	return f.playlists, f.listErr
+	if fn != nil {
+		return fn(offset)
+	}
+	return playlists, listErr
 }
 
 func (f *fakeSpotifyProvider) ListLikedTracks(ctx context.Context, accessToken string, offset, limit int) (domain.TrackPage, error) {

@@ -1,19 +1,13 @@
 <script lang="ts">
 	import { m } from '../../paraglide/messages.js';
 	import { user } from '#lib/stores/auth.js';
-	import { getPlaylists } from '#lib/api/client.js';
-	import { createPagedResource, rememberPlaylists } from '#lib/stores/playlists.js';
+	import { playlistsResource } from '#lib/stores/playlists.js';
 	import CoverArt from '#lib/components/CoverArt.svelte';
 import { trackCount } from '#lib/utils/plural.js';
 import { getLocale } from '../../paraglide/runtime.js';
 
 	const connected = $derived($user?.spotifyConnected ?? false);
-	// Keep the detail view's header available after client-side navigation.
-	const resource = createPagedResource(async (offset) => {
-		const page = await getPlaylists(offset, 50);
-		rememberPlaylists(page.items);
-		return page;
-	});
+	const resource = playlistsResource;
 
 	let sentinel = $state<HTMLDivElement | undefined>(undefined);
 
