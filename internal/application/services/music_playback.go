@@ -25,7 +25,7 @@ var ErrInvalidTrack = errors.New("track must be non-nil with a non-empty URL")
 // Redis-backed queue or an in-memory test double.
 type PlaybackQueue interface {
 	GetQueue(ctx context.Context, guildID string) (*Queue, error)
-	AddToQueue(ctx context.Context, guildID string, track *Track) error
+	AddToQueue(ctx context.Context, guildID string, track *Track) (int, error)
 	SaveQueue(ctx context.Context, queue *Queue) error
 }
 
@@ -212,23 +212,20 @@ func (s *MusicPlaybackService) enqueueTrack(ctx context.Context, guildID string,
 		track.Source = "spotify"
 	}
 
-	if err := s.queue.AddToQueue(ctx, guildID, track); err != nil {
+	depth, err := s.queue.AddToQueue(ctx, guildID, track)
+	if err != nil {
 		s.metrics.PlaybackFailure("queue")
 		log.Error("play failed adding to queue", "query", query, "track", track.Title, "error", err)
 		return nil, err
 	}
 
-	result := &PlaybackResult{Track: track, Started: !playing}
-
 	// Report the 1-based position of the track that was just added.
-	queue, err := s.queue.GetQueue(ctx, guildID)
-	if err != nil {
-		return nil, err
+	result := &PlaybackResult{
+		Track:    track,
+		Position: depth,
+		Started:  !playing,
 	}
-	if queue != nil {
-		result.Position = len(queue.Tracks)
-		s.metrics.QueueDepth(guildID, len(queue.Tracks))
-	}
+	s.metrics.QueueDepth(guildID, depth)
 
 	// Only kick off playback when the guild is idle.
 	if !playing {

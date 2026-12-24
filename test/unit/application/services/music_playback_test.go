@@ -15,6 +15,7 @@ import (
 type fakeQueue struct {
 	mu       sync.Mutex
 	queue    services.Queue
+	getCall  int
 	saveCall int
 }
 
@@ -22,13 +23,14 @@ func (q *fakeQueue) GetQueue(context.Context, string) (*services.Queue, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	q.getCall++
 	if q.queue.GuildID == "" {
 		return nil, nil
 	}
 	return &q.queue, nil
 }
 
-func (q *fakeQueue) AddToQueue(_ context.Context, guildID string, track *services.Track) error {
+func (q *fakeQueue) AddToQueue(_ context.Context, guildID string, track *services.Track) (int, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -36,7 +38,7 @@ func (q *fakeQueue) AddToQueue(_ context.Context, guildID string, track *service
 		q.queue.GuildID = guildID
 	}
 	q.queue.Tracks = append(q.queue.Tracks, track)
-	return nil
+	return len(q.queue.Tracks), nil
 }
 
 func (q *fakeQueue) SaveQueue(_ context.Context, queue *services.Queue) error {
@@ -177,6 +179,57 @@ func TestDisconnectStopsProviderAndConnection(t *testing.T) {
 	conn.mu.Unlock()
 	if !closed {
 		t.Fatal("Disconnect() did not close the connection")
+	}
+}
+
+func TestPlayDoesNotCallGetQueueBetweenAddToQueueAndAdvance(t *testing.T) {
+	provider := newFakeProvider()
+	queue := &fakeQueue{}
+	conn := &fakeConn{}
+	track := &services.Track{ID: "track-1", Title: "Test track", URL: "https://example.test/track"}
+	playback := services.NewMusicPlaybackService(
+		queue,
+		&fakeResolver{track: track},
+		&fakeStreamer{provider: provider},
+	)
+	t.Cleanup(func() { playback.Disconnect(context.Background(), "guild-1") })
+	playback.SetVoiceConn("guild-1", conn)
+
+	// Idle play: AddToQueue returns depth 1; only advance() should call GetQueue once.
+	first, err := playback.Play(context.Background(), "guild-1", "query 1")
+	if err != nil {
+		t.Fatalf("first Play() error = %v", err)
+	}
+	if !first.Started || first.Position != 1 {
+		t.Fatalf("first Play() = %+v, want Started=true Position=1", first)
+	}
+	if queue.getCall != 1 {
+		t.Fatalf("idle Play() GetQueue calls = %d, want 1 (from advance only)", queue.getCall)
+	}
+
+	// Busy enqueue: guild is already playing, so advance() is not called and
+	// Play() must not call GetQueue at all.
+	second, err := playback.Play(context.Background(), "guild-1", "query 2")
+	if err != nil {
+		t.Fatalf("second Play() error = %v", err)
+	}
+	if second.Started || second.Position != 1 {
+		t.Fatalf("second Play() = %+v, want Started=false Position=1", second)
+	}
+	if queue.getCall != 1 {
+		t.Fatalf("busy Play() GetQueue calls = %d, want 1 (no extra GetQueue)", queue.getCall)
+	}
+
+	// Second busy enqueue: position must reflect the returned depth (2).
+	third, err := playback.Play(context.Background(), "guild-1", "query 3")
+	if err != nil {
+		t.Fatalf("third Play() error = %v", err)
+	}
+	if third.Started || third.Position != 2 {
+		t.Fatalf("third Play() = %+v, want Started=false Position=2", third)
+	}
+	if queue.getCall != 1 {
+		t.Fatalf("third Play() GetQueue calls = %d, want 1 (no extra GetQueue)", queue.getCall)
 	}
 }
 
@@ -365,7 +418,7 @@ func (q *multiGuildQueue) GetQueue(_ context.Context, guildID string) (*services
 	return &cp, nil
 }
 
-func (q *multiGuildQueue) AddToQueue(_ context.Context, guildID string, track *services.Track) error {
+func (q *multiGuildQueue) AddToQueue(_ context.Context, guildID string, track *services.Track) (int, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -375,7 +428,7 @@ func (q *multiGuildQueue) AddToQueue(_ context.Context, guildID string, track *s
 		q.queues[guildID] = existing
 	}
 	existing.Tracks = append(existing.Tracks, track)
-	return nil
+	return len(existing.Tracks), nil
 }
 
 func (q *multiGuildQueue) SaveQueue(_ context.Context, queue *services.Queue) error {

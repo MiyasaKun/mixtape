@@ -33,11 +33,11 @@ func TestQueueServicePersistsAcrossInstances(t *testing.T) {
 
 	first := &services.Track{ID: "track-1", Title: "First track"}
 	second := &services.Track{ID: "track-2", Title: "Second track"}
-	if err := queue.AddToQueue(ctx, guildID, first); err != nil {
-		t.Fatalf("AddToQueue(first) error = %v", err)
+	if depth, err := queue.AddToQueue(ctx, guildID, first); err != nil || depth != 1 {
+		t.Fatalf("AddToQueue(first) = (%d, %v), want (1, nil)", depth, err)
 	}
-	if err := queue.AddToQueue(ctx, guildID, second); err != nil {
-		t.Fatalf("AddToQueue(second) error = %v", err)
+	if depth, err := queue.AddToQueue(ctx, guildID, second); err != nil || depth != 2 {
+		t.Fatalf("AddToQueue(second) = (%d, %v), want (2, nil)", depth, err)
 	}
 
 	reloaded := services.NewQueueService(cache)

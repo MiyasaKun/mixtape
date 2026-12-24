@@ -60,11 +60,11 @@ func TestQueueServiceReportsDepth(t *testing.T) {
 	queue := services.NewQueueService(cache, services.Telemetry{Metrics: stub})
 	t.Cleanup(func() { _ = queue.ClearQueue(context.Background(), guildID) })
 
-	if err := queue.AddToQueue(ctx, guildID, &services.Track{ID: "t1", Title: "first"}); err != nil {
-		t.Fatalf("AddToQueue(first) error = %v", err)
+	if depth, err := queue.AddToQueue(ctx, guildID, &services.Track{ID: "t1", Title: "first"}); err != nil || depth != 1 {
+		t.Fatalf("AddToQueue(first) = (%d, %v), want (1, nil)", depth, err)
 	}
-	if err := queue.AddToQueue(ctx, guildID, &services.Track{ID: "t2", Title: "second"}); err != nil {
-		t.Fatalf("AddToQueue(second) error = %v", err)
+	if depth, err := queue.AddToQueue(ctx, guildID, &services.Track{ID: "t2", Title: "second"}); err != nil || depth != 2 {
+		t.Fatalf("AddToQueue(second) = (%d, %v), want (2, nil)", depth, err)
 	}
 
 	stub.mu.Lock()
