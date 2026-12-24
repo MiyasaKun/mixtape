@@ -9,12 +9,21 @@ import (
 	"fiber_test/internal/infrastructure/logging"
 	"io"
 	"io/fs"
+	"path"
+	"strings"
 
 	"github.com/gofiber/contrib/v3/swaggerui"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/static"
+)
+
+const (
+	cacheControlImmutable = "public, max-age=31536000, immutable"
+	cacheControlNoCache   = "no-cache"
+	cacheControlStatic    = "public, max-age=3600"
 )
 
 type Router struct {
@@ -41,6 +50,11 @@ func NewRouter(
 
 	app := fiber.New(fiber.Config{
 		AppName: "Discord Music Bot",
+		CompressedFileSuffixes: map[string]string{
+			"gzip": ".gz",
+			"br":   ".br",
+			"zstd": ".zst",
+		},
 	})
 
 	app.Use(cors.New(cors.Config{
@@ -52,6 +66,9 @@ func NewRouter(
 	app.Use(requestid.New())
 	app.Use(middleware.ObserveRequests(httpMetrics))
 	app.Use(middleware.RequestLog(appLogger))
+	app.Use(compress.New(compress.Config{
+		Next: isPrecompressedBinaryAsset,
+	}))
 	app.Use(swaggerui.New(swaggerui.Config{
 		BasePath: "/",
 		FilePath: "./docs/swagger.json",
@@ -97,11 +114,35 @@ func NewRouter(
 	app.Use(static.New("/", static.Config{
 		FS:              staticFS,
 		IndexNames:      []string{"index.html"},
+		Compress:        true,
+		ModifyResponse:  staticCacheControl,
 		NotFoundHandler: r.spaFallback,
 	}))
 
 	r.app = app
 	return r
+}
+
+func isPrecompressedBinaryAsset(c fiber.Ctx) bool {
+	switch strings.ToLower(path.Ext(c.Path())) {
+	case ".woff2", ".woff", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif":
+		return true
+	default:
+		return false
+	}
+}
+
+func staticCacheControl(c fiber.Ctx) error {
+	reqPath := c.Path()
+	switch {
+	case strings.HasPrefix(reqPath, "/_app/immutable/"):
+		c.Set(fiber.HeaderCacheControl, cacheControlImmutable)
+	case reqPath == "/" || reqPath == "/index.html" || strings.HasSuffix(reqPath, "/index.html"):
+		c.Set(fiber.HeaderCacheControl, cacheControlNoCache)
+	default:
+		c.Set(fiber.HeaderCacheControl, cacheControlStatic)
+	}
+	return nil
 }
 
 func (r *Router) spaFallback(c fiber.Ctx) error {
@@ -116,8 +157,13 @@ func (r *Router) spaFallback(c fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).SendString("Internal server error")
 	}
 
-	c.Set("Content-Type", "text/html; charset=utf-8")
-	return c.Send(content)
+	c.Set(fiber.HeaderContentType, "text/html; charset=utf-8")
+	c.Set(fiber.HeaderCacheControl, cacheControlNoCache)
+	return c.Status(fiber.StatusOK).Send(content)
+}
+
+func (r *Router) App() *fiber.App {
+	return r.app
 }
 
 func (r *Router) Listen(addr string) error {
